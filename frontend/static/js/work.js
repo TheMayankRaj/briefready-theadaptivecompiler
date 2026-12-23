@@ -18,7 +18,7 @@ let p,
   modalSubmit;
 const dialog = $("#dialog"),
   content = $("#content"),
-  live = () => statusInfo.configured.length && !p.demo;
+  live = () => statusInfo.configured.length && statusInfo.mode === "gemini" && !p.demo;
 const projectPath = () => "projects/" + p.id;
 function modal(title, html, submit, wide = false) {
   $("#modal-title").textContent = title;
@@ -110,14 +110,11 @@ function saved(text = "Saved") {
   icons();
 }
 function mode() {
-  $("#provider").innerHTML =
-    icon("radio") +
-    " " +
-    (statusInfo.configured.length
-      ? esc(statusInfo.provider) +
-        " · " +
-        (statusInfo.selected ? "Verified" : "Configured")
-      : "Local mode");
+  const statusLabel =
+    statusInfo.configured.length && statusInfo.mode === "gemini"
+      ? `${esc(statusInfo.provider)} · Live`
+      : "Local mode";
+  $("#provider").innerHTML = icon("radio") + " " + statusLabel;
   $("#mode").innerHTML =
     (p.demo
       ? '<div class="banner">Demo Mode — Example data. Live AI analysis is not connected.</div>'
@@ -308,9 +305,13 @@ const checklistText = () =>
     .join("\n");
 function settings() {
   const s = statusInfo;
+  const stateMsg =
+    s.configured.length && s.mode === "gemini"
+      ? "Live Gemini AI is active. If tokens or quota run out, BriefReady continues directly in Local rules mode."
+      : "Running in Local rules mode. BriefReady checks Gemini again automatically later or when you click Test connection.";
   modal(
     "Connection settings",
-    `<p>${s.configured.length ? "Test the connection to verify compatible models. Tests use a small amount of provider quota." : "The AI provider is not configured. Add a key to the server environment to enable live analysis. Local rules remain available."}</p>
+    `<p>${esc(stateMsg)}</p>
  ${
    s.configured.length
      ? select(
@@ -325,14 +326,14 @@ function settings() {
    s.models?.length
      ? select(
          "model",
-         "Verified model",
+         "Active model",
          s.models.map((v) => [v, v]),
          s.selected,
        ) + button("model", "Use model", "check")
      : ""
  }
  <hr><p>${s.speech ? "Audio transcription configured." : "Speech transcription is not configured."}</p>
- <p>Live analysis, question editing, rewrites and assistant requests may send relevant project content to the configured primary or backup provider.</p>
+ <p>Live analysis, question editing, rewrites and assistant requests use Gemini when available and fall back to Local rules automatically on quota or service errors.</p>
  ${button("demo", "Open a separate demo", "play")}`,
   );
 }
@@ -526,9 +527,11 @@ async function action(act, id) {
       settings();
       $("#modal").insertAdjacentHTML(
         "afterbegin",
-        statusInfo.backup_verified
-          ? "<b>Primary unavailable. Backup verified.</b>"
-          : '<b class="confirmed">Connection verified</b>',
+        statusInfo.mode === "local_fallback"
+          ? "<b>Local rules mode active.</b>"
+          : statusInfo.backup_verified
+            ? "<b>Primary unavailable. Backup verified.</b>"
+            : '<b class="confirmed">Connection verified</b>',
       );
       break;
     case "assistant":
@@ -737,12 +740,18 @@ async function action(act, id) {
       const s = item(p.brief, id);
       const previous = act === "previous-instruction";
       if (act === "rewrite") activity("Rewriting…");
-      const value =
-        act === "rewrite"
-          ? (await api(projectPath() + "/brief/rewrite", "POST", { id })).text
-          : previous
-            ? s.previous
-            : s.generated;
+      let value;
+      if (act === "rewrite") {
+        const res = await api(projectPath() + "/brief/rewrite", "POST", { id });
+        if (res.switchedToLocal) {
+          statusInfo = await api("settings/models");
+          render();
+          break;
+        }
+        value = res.text;
+      } else {
+        value = previous ? s.previous : s.generated;
+      }
       form(
         "Review " + s.title,
         `<h4>Current text</h4><p class="preserve">${esc(s.text)}</p><h4>${previous ? "Previous draft" : "Suggested text"}</h4><p class="preserve">${esc(value)}</p>`,

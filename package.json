@@ -10,10 +10,11 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node --check server.js && node --check lib/store.js && node --check lib/evidence.js && node --check lib/instruction.js && node --check lib/analysis.js && node --check lib/proposal.js && node --check lib/workflow.js && node --check lib/export.js",
+    "build": "node --check server.js && node --check lib/store.js && node --check lib/evidence.js && node --check lib/instruction.js && node --check lib/analysis.js && node --check lib/proposal.js && node --check lib/workflow.js && node --check lib/export.js && node --check lib/gemini.js",
     "lint": "npm run build"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "cookie-parser": "^1.4.7",
     "docx": "^9.19.0",
     "dotenv": "^18.0.10",

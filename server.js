@@ -7,7 +7,15 @@ import express from "express";
 import multer from "multer";
 import { GAPS } from "./lib/analysis.js";
 import { exportDocx, exportPdf } from "./lib/export.js";
-import { BRIEF_VERSION, buildBrief } from "./lib/proposal.js";
+import {
+  canTryGemini,
+  getFallbackStatus,
+  getModel,
+  rewriteQuestionWithGemini,
+  rewriteSectionWithGemini,
+  testConnection,
+} from "./lib/gemini.js";
+import { BRIEF_VERSION, buildBrief, preservesTerms, supported } from "./lib/proposal.js";
 import {
   Problem,
   createProject,
@@ -27,9 +35,10 @@ import {
   addMessage,
   decide,
   editRequirement,
-  helper,
+  helperHybrid,
   projectAnalysis,
-  proposals,
+  projectAnalysisHybrid,
+  proposalsHybrid,
   recompute,
   refresh,
 } from "./lib/workflow.js";
@@ -113,10 +122,14 @@ function loadProject(req, analysed = false) {
 }
 
 function statusPayload() {
+  const fb = getFallbackStatus();
   return {
     provider: "gemini",
-    configured: [],
-    selected: "",
+    configured: fb.configured ? ["gemini"] : [],
+    selected: fb.configured ? getModel() : "",
+    mode: fb.mode,
+    fallbackReason: fb.fallbackReason,
+    retryAt: fb.retryAt,
     speech: false,
     max_mb: MAX_UPLOAD_MB,
     demo: DEMO_MODE,
@@ -153,15 +166,30 @@ api.get("/settings/status", (_req, res) => {
 });
 
 api.get("/settings/models", (_req, res) => {
-  res.json({ ...statusPayload(), models: [] });
+  const status = statusPayload();
+  res.json({ ...status, models: status.configured.length ? [getModel()] : [] });
 });
 
-api.post("/settings/models", (_req, _res, next) => {
-  next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+api.post("/settings/models", (req, res, next) => {
+  const fb = getFallbackStatus();
+  if (!fb.configured) {
+    return next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+  }
+  const status = statusPayload();
+  res.json({ ...status, models: [getModel()] });
 });
 
-api.post("/settings/test-connection", (_req, _res, next) => {
-  next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+api.post("/settings/test-connection", async (_req, res, next) => {
+  try {
+    const result = await testConnection();
+    if (result.code === "NO_PROVIDER") {
+      return next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+    }
+    const status = statusPayload();
+    res.json({ ...status, models: result.models || [] });
+  } catch (err) {
+    next(err);
+  }
 });
 
 api.get("/projects", (req, res) => {
@@ -314,10 +342,14 @@ api.delete("/projects/:pid/attachments/:aid", (req, res) => {
   res.json(saveProject(req.briefSession.guest, p));
 });
 
-api.post("/projects/:pid/analyse", (req, res) => {
-  const p = loadProject(req);
-  projectAnalysis(p);
-  res.json(saveProject(req.briefSession.guest, p));
+api.post("/projects/:pid/analyse", async (req, res, next) => {
+  try {
+    const p = loadProject(req);
+    await projectAnalysisHybrid(p);
+    res.json(saveProject(req.briefSession.guest, p));
+  } catch (err) {
+    next(err);
+  }
 });
 
 api.patch("/projects/:pid/requirements/:rid", (req, res) => {
@@ -326,44 +358,58 @@ api.patch("/projects/:pid/requirements/:rid", (req, res) => {
   res.json(saveProject(req.briefSession.guest, p));
 });
 
-const handleQuestion = (req, res) => {
-  const p = loadProject(req, true);
-  const inp = requireObjectBody(req);
-  const q = findById(p.questions, req.params.qid);
-  const op = inp.action;
-  if (op === "simplify" || op === "regenerate") {
-    const r = findById(p.analysis.requirements, q.related);
-    if (op === "simplify") {
-      q.text = `Can you clarify ${r.title.toLowerCase()}?`;
-    } else {
-      q.text =
-        q.text !== q.original
-          ? q.original
-          : `What should we agree on for ${r.title.toLowerCase()}?`;
+const handleQuestion = async (req, res, next) => {
+  try {
+    const p = loadProject(req, true);
+    const inp = requireObjectBody(req);
+    const q = findById(p.questions, req.params.qid);
+    const op = inp.action;
+    if (op === "simplify" || op === "regenerate") {
+      const r = findById(p.analysis.requirements, q.related);
+      let updatedText = "";
+      if (canTryGemini(p)) {
+        const aiResult = await rewriteQuestionWithGemini(q.text, r, op);
+        if (aiResult.ok) updatedText = aiResult.text;
+      }
+      if (!updatedText) {
+        updatedText =
+          op === "simplify"
+            ? `Can you clarify ${r.title.toLowerCase()}?`
+            : q.text !== q.original
+              ? q.original
+              : `What should we agree on for ${r.title.toLowerCase()}?`;
+      }
+      q.text = updatedText;
     }
-  }
-  if ("text" in inp) q.text = validateString(inp.text, 2000);
-  if ("status" in inp) {
-    if (!["open", "answered", "removed"].includes(inp.status)) {
-      throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+    if ("text" in inp) q.text = validateString(inp.text, 2000);
+    if ("status" in inp) {
+      if (!["open", "answered", "removed"].includes(inp.status)) {
+        throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+      }
+      q.status = inp.status;
     }
-    q.status = inp.status;
+    buildBrief(p);
+    res.json(saveProject(req.briefSession.guest, p));
+  } catch (err) {
+    next(err);
   }
-  buildBrief(p);
-  res.json(saveProject(req.briefSession.guest, p));
 };
 api.patch("/projects/:pid/questions/:qid", handleQuestion);
 api.post("/projects/:pid/questions/:qid", handleQuestion);
 
-api.post("/projects/:pid/clarifications", (req, res) => {
-  const p = loadProject(req, true);
-  const inp = requireObjectBody(req);
-  const sources = (p.sources || []).filter((s) => s.reply && !s.submitted && !s.removed);
-  if (inp.text) {
-    sources.push(addMessage(p, inp.text, "client reply", { reply: true }));
+api.post("/projects/:pid/clarifications", async (req, res, next) => {
+  try {
+    const p = loadProject(req, true);
+    const inp = requireObjectBody(req);
+    const sources = (p.sources || []).filter((s) => s.reply && !s.submitted && !s.removed);
+    if (inp.text) {
+      sources.push(addMessage(p, inp.text, "client reply", { reply: true }));
+    }
+    await proposalsHybrid(p, sources);
+    res.json(saveProject(req.briefSession.guest, p));
+  } catch (err) {
+    next(err);
   }
-  proposals(p, sources);
-  res.json(saveProject(req.briefSession.guest, p));
 });
 
 api.post("/projects/:pid/changes/:cid/:action", (req, res) => {
@@ -401,9 +447,37 @@ api.patch("/projects/:pid/brief", (req, res) => {
   res.json(saveProject(req.briefSession.guest, p));
 });
 
-api.post("/projects/:pid/brief/rewrite", (req, res, next) => {
-  loadProject(req, true);
-  next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+api.post("/projects/:pid/brief/rewrite", async (req, res, next) => {
+  try {
+    const p = loadProject(req, true);
+    const section = findById(p.brief, requireObjectBody(req).id);
+    if (!canTryGemini(p)) {
+      return res.json({ text: section.text, switchedToLocal: true });
+    }
+    if (section.id === "request" || section.id === "references") {
+      throw new Problem("Original quotations cannot be rewritten with AI.");
+    }
+    const approved = (p.analysis.requirements || []).filter((r) =>
+      r.status === "confirmed" || r.status === "excluded",
+    );
+    const aiResult = await rewriteSectionWithGemini(section, approved);
+    if (!aiResult.ok) {
+      return res.json({ text: section.text, switchedToLocal: true });
+    }
+    const figures = (txt) => (String(txt || "").match(/[₹€£$]?\d+(?:[.,]\d+)*%?/g) || []).sort();
+    if (JSON.stringify(figures(aiResult.text)) !== JSON.stringify(figures(section.text))) {
+      throw new Problem("The rewrite changed a numeric detail. Original text kept. Please retry.");
+    }
+    if (
+      !supported(aiResult.text, section.text) ||
+      ((section.id === "budget" || section.id === "timeline") && !preservesTerms(aiResult.text, section.text))
+    ) {
+      throw new Problem("The rewrite changed a project detail. Original text kept.");
+    }
+    res.json({ text: aiResult.text });
+  } catch (err) {
+    next(err);
+  }
 });
 
 api.post("/projects/:pid/deliverables", (req, res) => {
@@ -485,13 +559,18 @@ api.delete("/projects/:pid/deliverables/:did", (req, res) => {
   res.json(saveProject(req.briefSession.guest, p));
 });
 
-api.post("/projects/:pid/assistant", (req, res) => {
-  const p = loadProject(req);
-  const inp = requireObjectBody(req);
-  const text = validateString(inp.text, 2000);
-  const answer = helper(p, text);
-  p.assistant.push({ text, answer, at: now() });
-  res.json(saveProject(req.briefSession.guest, p));
+api.post("/projects/:pid/assistant", async (req, res, next) => {
+  try {
+    const p = loadProject(req);
+    const inp = requireObjectBody(req);
+    const text = validateString(inp.text, 2000);
+    const tab = validateString(inp.tab || "request", 30);
+    const answer = await helperHybrid(p, text, tab);
+    p.assistant.push({ text, answer, at: now() });
+    res.json(saveProject(req.briefSession.guest, p));
+  } catch (err) {
+    next(err);
+  }
 });
 
 api.get("/projects/:pid/export/:fmt", async (req, res, next) => {
