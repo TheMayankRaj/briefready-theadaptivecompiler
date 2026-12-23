@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<%- include('partials/head', { title: 'BriefReady — Crazy about clarity.', csrf }) %>
+<link rel="preload" href="/assets/images/alps.png" as="image">
+<link rel="stylesheet" href="/assets/css/landing.css">
+<script defer src="/assets/vendor/lucide.min.js"></script>
+<script defer src="/assets/js/base.js"></script>
+<script defer src="/assets/js/landing.js"></script>
+</head>
+<body>
+<%
+const nav = [
+  ['how', 'How it works'],
+  ['capabilities', 'Capabilities'],
+  ['categories', 'Project types'],
+  ['faq', 'FAQ'],
+];
+const previewTabs = [
+  ['Request', 'message-square-text'],
+  ['Review', 'list-checks'],
+  ['Relationships', 'workflow'],
+  ['Clarify', 'messages-square'],
+  ['Final Brief', 'file-text'],
+];
+const capabilities = [
+  ['paperclip', 'Start with what you have', 'Paste a conversation, upload a document, or share a screenshot. Add context in English, Hindi, or Hinglish.'],
+  ['scan-text', 'Trace every decision', 'Open the original passage behind a requirement. See where the client was clear and where you need a second look.'],
+  ['git-fork', 'See what depends on what', 'Follow connections between requirements, open decisions, and deliverables in a searchable project map.'],
+  ['message-circle-question', 'Ask better questions', 'Get a prioritized list of questions. Review each client reply before it changes your brief.'],
+  ['history', 'Keep the original record', 'Revisit earlier requirements, restore versions, and keep your own wording when the project changes.'],
+  ['file-down', 'Hand over a finished brief', 'Edit the document, check off deliverables, and download the latest version as a PDF or Word file.'],
+];
+const categories = [
+  ['Website Development', 'panels-top-left'],
+  ['Mobile Applications', 'smartphone'],
+  ['AI and Machine Learning', 'brain-circuit'],
+  ['Data and Analytics', 'chart-no-axes-combined'],
+  ['Graphic Design', 'pen-tool'],
+  ['UI/UX Design', 'figma'],
+  ['Marketing', 'megaphone'],
+  ['Business', 'briefcase-business'],
+  ['Finance', 'landmark'],
+  ['Education', 'graduation-cap'],
+  ['Healthcare', 'heart-pulse'],
+  ['Research', 'microscope'],
+  ['Cybersecurity', 'shield-check'],
+  ['Other Projects', 'shapes'],
+];
+const faqs = [
+  ['Do I need an account?', 'No. Projects belong to your current browser session. Keep the session cookie and download important briefs before you clear it or change devices.'],
+  ['Can I use BriefReady without AI?', 'Yes. Local rules can organize a request, flag common gaps and prepare a draft. Live AI analysis, vision and rewriting require a configured server provider. You can also explore a separate example project.'],
+  ['Where does my information go?', 'Your project and files are stored on this server. Live analysis sends active material to the configured provider. Audio is sent to the configured transcription service when uploaded. You can delete a project from its workspace.'],
+  ['What if the client hasn’t answered everything?', 'Export at any point after analysis. Open decisions, assumptions and missing details stay separate from confirmed requirements.'],
+];
+%>
+<main>
+<section class="hero">
+<header class="topnav">
+<%- include('partials/logo') %>
+<nav id="links" aria-label="Primary"><% nav.forEach(([id, label]) => { %><a href="#<%= id %>"><%= label %></a><% }); %></nav>
+<div class="nav-actions"><a class="action dark" href="/workspace">Open workspace <i data-lucide="arrow-up-right"></i></a><button aria-label="Toggle navigation" id="menu" aria-expanded="false" aria-controls="links"><i data-lucide="menu"></i></button></div>
+</header>
+<div class="hero-copy">
+<div class="tagline"><i data-lucide="sparkles"></i> Crazy about clarity.</div>
+<h1>Turn unclear ideas into<br><span>clear project briefs.</span></h1>
+<p>BriefReady turns messy requests, notes, and files into structured,<br class="wide"> editable briefs with every requirement linked to its source.</p>
+<div class="cta"><a class="action blue start" href="/workspace?new=1">Start a Project <i data-lucide="arrow-right"></i></a><a class="action explore" href="#capabilities"><i data-lucide="compass"></i>Explore Capabilities</a></div>
+</div>
+<div class="showcase" id="how">
+<div class="window">
+<aside><%- include('partials/logo') %><div class="eyebrow">Workspace</div>
+<div class="preview-tabs" aria-label="Example workflow">
+<% previewTabs.forEach(([key, ico], idx) => { %><button data-tab="<%= idx %>" aria-pressed="<%= idx === 1 ? 'true' : 'false' %>"><i data-lucide="<%= ico %>"></i><%= key %></button><% }); %></div>
+</aside>
+<div class="preview">
+<div class="crumb"><span><i data-lucide="folder-open"></i> Luna Studio website</span><span class="sample">Example project</span><a href="/workspace?demo=1" class="demo">Try demo <i data-lucide="arrow-up-right"></i></a></div>
+<div id="sample-content" aria-live="polite"></div>
+</div></div></div>
+<div class="caption">Explore the five steps above or <a href="/workspace?demo=1">open the interactive demo <i data-lucide="arrow-up-right"></i></a></div>
+</section>
+<section class="block" id="capabilities">
+<div class="section-label">Capabilities</div>
+<h2>From first message to final brief.</h2>
+<div class="row g-3 text-start">
+<% capabilities.forEach(([ico, t, info]) => { %>
+<div class="col-lg-4 col-sm-6"><article><i data-lucide="<%= ico %>"></i><h3><%= t %></h3><p><%= info %></p></article></div><% }); %>
+</div></section>
+<section class="types" id="categories"><div class="block"><div class="section-label">Project types</div><h2>What are you working on?</h2><div class="gallery">
+<% categories.forEach(([type, ico]) => { %><a href="/workspace?new=1&amp;category=<%= encodeURIComponent(type) %>"><i data-lucide="<%= ico %>"></i><%= type %></a><% }); %></div></div></section>
+<section id="faq" class="block"><div class="section-label">FAQ</div><h2>Before you start</h2>
+<% faqs.forEach(([q, answer]) => { %>
+<details><summary><%= q %><i data-lucide="plus"></i></summary><p><%= answer %></p></details><% }); %>
+<div class="mt-5"><a class="action blue start" href="/workspace?new=1">Start a Project <i data-lucide="arrow-right"></i></a></div>
+</section>
+</main><footer><%- include('partials/logo') %><% nav.forEach(([id, label]) => { %><a href="#<%= id %>"><%= label %></a><% }); %><span>Crazy about clarity.</span></footer>
+<div id="notice" role="status" aria-live="polite"></div>
+<noscript>Enable JavaScript to work on a project.</noscript>
+</body>
+</html>

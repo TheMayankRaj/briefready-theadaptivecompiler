@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+<%- include('partials/head', { title: 'BriefReady — Error', csrf }) %>
+<script defer src="/assets/vendor/lucide.min.js"></script>
+<script defer src="/assets/js/base.js"></script>
+</head>
+<body>
+<main class="container text-center py-5">
+<%- include('partials/logo') %>
+<h1 class="mt-5"><%= status %></h1>
+<p><%= message %></p>
+<a class="action blue" href="/">Back home</a> <a class="action" href="/workspace">Open workspace</a>
+</main>
+<div id="notice" role="status" aria-live="polite"></div>
+<noscript>Enable JavaScript to work on a project.</noscript>
+</body>
+</html>

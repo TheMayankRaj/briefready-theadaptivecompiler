@@ -1,0 +1,597 @@
+import "dotenv/config";
+import crypto from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import cookieParser from "cookie-parser";
+import express from "express";
+import multer from "multer";
+import { GAPS } from "./lib/analysis.js";
+import { exportDocx, exportPdf } from "./lib/export.js";
+import { BRIEF_VERSION, buildBrief } from "./lib/proposal.js";
+import {
+  Problem,
+  createProject,
+  deleteFile,
+  findById,
+  getFile,
+  getOrCreateSession,
+  getProject,
+  listRecentProjects,
+  now,
+  saveProject,
+  storeFile,
+  uid,
+  validateString,
+} from "./lib/store.js";
+import {
+  addMessage,
+  decide,
+  editRequirement,
+  helper,
+  projectAnalysis,
+  proposals,
+  recompute,
+  refresh,
+} from "./lib/workflow.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 3000);
+const MAX_UPLOAD_MB = Math.min(25, Math.max(1, Number(process.env.MAX_UPLOAD_MB || 15)));
+const DEMO_MODE = process.env.DEMO_MODE === "true";
+const MISSING_PROVIDER_MSG = "The AI provider is not configured. Please configure the server environment.";
+const COOKIE_NAME = "briefready_sid";
+
+const app = express();
+app.set("trust proxy", 1);
+app.set("view engine", "ejs");
+app.set("views", path.join(__dirname, "views"));
+
+// Serve existing vendored static assets at both /assets and /static.
+const staticDir = path.join(__dirname, "frontend", "static");
+app.use("/assets", express.static(staticDir, { maxAge: "1h" }));
+app.use("/static", express.static(staticDir, { maxAge: "1h" }));
+
+app.use(cookieParser());
+app.use(express.json({ limit: "600kb" }));
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024, files: 1 },
+});
+
+// Basic security headers — keep iframe embedding allowed for AI Studio preview.
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "same-origin");
+  res.setHeader("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)");
+  res.setHeader("Cache-Control", "private, no-store");
+  next();
+});
+
+// Health check
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok" });
+});
+
+// Session & CSRF middleware
+app.use((req, res, next) => {
+  const { id, session, isNew } = getOrCreateSession(req.cookies[COOKIE_NAME]);
+  req.briefSession = session;
+  res.locals.csrf = session.csrf;
+  if (isNew) {
+    const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
+    res.cookie(COOKIE_NAME, id, {
+      httpOnly: true,
+      sameSite: isHttps ? "none" : "lax",
+      secure: isHttps,
+      path: "/",
+    });
+  }
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+    const provided = Buffer.from(String(req.get("X-CSRF-Token") || ""));
+    const expected = Buffer.from(session.csrf);
+    if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+      return next(new Problem("Session expired. Refresh the page.", "FORBIDDEN", 403));
+    }
+  }
+  next();
+});
+
+function loadProject(req, analysed = false) {
+  const p = getProject(req.briefSession.guest, req.params.pid);
+  const ifMatch = req.get("If-Match");
+  if (req.method !== "GET" && ifMatch !== undefined && ifMatch !== String(p.rev)) {
+    throw new Problem("Newer version saved. Refresh before editing.", "CONFLICT", 409);
+  }
+  if (p.analysis && p.brief_version !== BRIEF_VERSION) {
+    buildBrief(p);
+  }
+  if (analysed && !p.analysis) {
+    throw new Problem("Analyse your project first.");
+  }
+  return p;
+}
+
+function statusPayload() {
+  return {
+    provider: "gemini",
+    configured: [],
+    selected: "",
+    speech: false,
+    max_mb: MAX_UPLOAD_MB,
+    demo: DEMO_MODE,
+  };
+}
+
+function requireObjectBody(req) {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+  }
+  return req.body;
+}
+
+function createDemoProject(owner) {
+  const p = createProject(owner, true);
+  p.title = "Luna Studio website";
+  addMessage(
+    p,
+    "We need a modern website for our design studio with a product catalogue, online ordering and online payments. Launch ASAP.",
+  );
+  addMessage(
+    p,
+    "Our audience is local shoppers. No user login. Our budget is ₹90,000.",
+  );
+  projectAnalysis(p);
+  return saveProject(owner, p);
+}
+
+// --- API Routes ---
+const api = express.Router();
+
+api.get("/settings/status", (_req, res) => {
+  res.json(statusPayload());
+});
+
+api.get("/settings/models", (_req, res) => {
+  res.json({ ...statusPayload(), models: [] });
+});
+
+api.post("/settings/models", (_req, _res, next) => {
+  next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+});
+
+api.post("/settings/test-connection", (_req, _res, next) => {
+  next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+});
+
+api.get("/projects", (req, res) => {
+  res.json({ projects: listRecentProjects(req.briefSession.guest) });
+});
+
+api.post("/projects", (req, res) => {
+  const inp = requireObjectBody(req);
+  const demo = inp.demo === true;
+  if (demo) {
+    return res.status(201).json(createDemoProject(req.briefSession.guest));
+  }
+  const title = validateString(inp.title !== undefined ? inp.title : "Untitled project", 100);
+  const p = createProject(req.briefSession.guest, false);
+  p.title = title;
+  res.status(201).json(saveProject(req.briefSession.guest, p));
+});
+
+api.get("/projects/:pid", (req, res) => {
+  res.json(loadProject(req));
+});
+
+api.patch("/projects/:pid", (req, res) => {
+  const p = loadProject(req);
+  const inp = requireObjectBody(req);
+  if ("title" in inp) {
+    p.title = validateString(inp.title, 100);
+    if (p.analysis) buildBrief(p);
+  }
+  if ("dismiss" in inp) {
+    p.dismissed.push(validateString(inp.dismiss, 64));
+  }
+  refresh(p);
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.delete("/projects/:pid", (req, res) => {
+  const p = loadProject(req);
+  saveProject(req.briefSession.guest, p, true);
+  res.json({ success: true });
+});
+
+api.post("/projects/:pid/messages", (req, res) => {
+  const p = loadProject(req);
+  const inp = requireObjectBody(req);
+  let key = null;
+  if (inp.hint) {
+    findById(p.hints || [], inp.hint);
+    const candidate = String(inp.hint).replace(/^gap_/, "");
+    key = candidate in GAPS ? candidate : null;
+  }
+  addMessage(p, inp.text, inp.suggestion === true ? "suggestion" : "message", key ? { hint: key } : {});
+  res.status(201).json(saveProject(req.briefSession.guest, p));
+});
+
+api.post("/projects/:pid/attachments", upload.single("file"), (req, res) => {
+  const p = loadProject(req);
+  const existingFiles = (p.sources || []).filter((s) => s.filename);
+  if (existingFiles.length >= 16) {
+    throw new Problem("Up to 16 attachments per project, including archived sources.");
+  }
+  const f = req.file;
+  if (!f || !f.originalname) {
+    throw new Problem("Choose a file.");
+  }
+  if (!f.buffer || f.buffer.length === 0 || f.buffer.length > MAX_UPLOAD_MB * 1024 * 1024) {
+    throw new Problem("Empty file or upload exceeds the file size limit.");
+  }
+  const reply = req.body?.reply === "true";
+  const rawName = f.originalname.replace(/\\/g, "/").split("/").pop() || "source";
+  const ext = path.extname(rawName).toLowerCase().replace(/^\./, "");
+  const safeBase = path.basename(rawName, path.extname(rawName)).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 105) || "source";
+  const filename = ext ? `${safeBase}.${ext}` : safeBase;
+
+  if (["mp3", "m4a", "wav"].includes(ext)) {
+    throw new Problem("Speech transcription is not configured.");
+  }
+  if (["png", "jpg", "jpeg", "webp"].includes(ext)) {
+    throw new Problem(
+      "No readable text detected. Configure a vision model to analyse sketches or screenshots.",
+    );
+  }
+  if (ext !== "txt") {
+    throw new Problem(
+      "This runtime currently supports plain text (.txt) uploads. Paste PDF or DOCX text directly into the request box.",
+    );
+  }
+
+  let text = f.buffer.toString("utf8");
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  validateString(text, 50000);
+
+  const id = uid();
+  const s = {
+    id,
+    filename,
+    original_name: validateString(rawName, 255),
+    reply,
+    kind: "document",
+    mime: "text/plain; charset=utf-8",
+    size: f.buffer.length,
+    text,
+    at: now(),
+  };
+  storeFile(id, f.buffer, s.mime, filename);
+  try {
+    p.sources.push(s);
+    if (!reply) {
+      p.dirty = true;
+      refresh(p);
+    }
+    res.status(201).json(saveProject(req.briefSession.guest, p));
+  } catch (err) {
+    deleteFile(id);
+    throw err;
+  }
+});
+
+api.get("/projects/:pid/attachments/:aid", (req, res) => {
+  const p = loadProject(req);
+  const s = findById(p.sources, req.params.aid);
+  if (!s.filename) throw new Problem("Item not found.", "NOT_FOUND", 404);
+  const entry = getFile(s.id);
+  if (!entry) throw new Problem("Item not found.", "NOT_FOUND", 404);
+  res.setHeader("Content-Type", s.mime || "application/octet-stream");
+  if (s.kind !== "image") {
+    res.setHeader("Content-Disposition", `attachment; filename="${s.filename.replace(/"/g, "")}"`);
+  }
+  res.send(entry.buffer);
+});
+
+api.delete("/projects/:pid/attachments/:aid", (req, res) => {
+  const p = loadProject(req);
+  const s = findById(p.sources, req.params.aid);
+  if (!s.filename) throw new Problem("Item not found.", "NOT_FOUND", 404);
+  if (s.submitted) {
+    throw new Problem("Submitted replies are preserved in history.");
+  }
+  s.removed = true;
+  if (!s.reply) {
+    p.dirty = true;
+    refresh(p);
+  }
+  if (!p.analysis || s.reply) {
+    p.sources = p.sources.filter((item) => item.id !== s.id);
+    const saved = saveProject(req.briefSession.guest, p);
+    deleteFile(s.id);
+    return res.json(saved);
+  }
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.post("/projects/:pid/analyse", (req, res) => {
+  const p = loadProject(req);
+  projectAnalysis(p);
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.patch("/projects/:pid/requirements/:rid", (req, res) => {
+  const p = loadProject(req, true);
+  editRequirement(p, findById(p.analysis.requirements, req.params.rid), requireObjectBody(req));
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+const handleQuestion = (req, res) => {
+  const p = loadProject(req, true);
+  const inp = requireObjectBody(req);
+  const q = findById(p.questions, req.params.qid);
+  const op = inp.action;
+  if (op === "simplify" || op === "regenerate") {
+    const r = findById(p.analysis.requirements, q.related);
+    if (op === "simplify") {
+      q.text = `Can you clarify ${r.title.toLowerCase()}?`;
+    } else {
+      q.text =
+        q.text !== q.original
+          ? q.original
+          : `What should we agree on for ${r.title.toLowerCase()}?`;
+    }
+  }
+  if ("text" in inp) q.text = validateString(inp.text, 2000);
+  if ("status" in inp) {
+    if (!["open", "answered", "removed"].includes(inp.status)) {
+      throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+    }
+    q.status = inp.status;
+  }
+  buildBrief(p);
+  res.json(saveProject(req.briefSession.guest, p));
+};
+api.patch("/projects/:pid/questions/:qid", handleQuestion);
+api.post("/projects/:pid/questions/:qid", handleQuestion);
+
+api.post("/projects/:pid/clarifications", (req, res) => {
+  const p = loadProject(req, true);
+  const inp = requireObjectBody(req);
+  const sources = (p.sources || []).filter((s) => s.reply && !s.submitted && !s.removed);
+  if (inp.text) {
+    sources.push(addMessage(p, inp.text, "client reply", { reply: true }));
+  }
+  proposals(p, sources);
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.post("/projects/:pid/changes/:cid/:action", (req, res) => {
+  const { action } = req.params;
+  if (action !== "approve" && action !== "reject") {
+    throw new Problem("We couldn’t find that page or project.", "NOT_FOUND", 404);
+  }
+  const p = loadProject(req, true);
+  decide(p, findById(p.changes, req.params.cid), action === "approve", requireObjectBody(req));
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.patch("/projects/:pid/brief", (req, res) => {
+  const p = loadProject(req, true);
+  const sections = requireObjectBody(req).sections || {};
+  if (!sections || typeof sections !== "object" || Array.isArray(sections)) {
+    throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+  }
+  if ("instruction" in sections && sections.instruction === null) {
+    buildBrief(p);
+  }
+  for (const [key, value] of Object.entries(sections)) {
+    const section = findById(p.brief, key);
+    if (key === "instruction") delete section.previous;
+    if (value === null) {
+      section.text = section.generated;
+      section.manual = false;
+      section.changed = false;
+    } else {
+      section.text = validateString(value, Math.max(40000, section.generated.length + 5000), true);
+      section.manual = true;
+      section.changed = false;
+    }
+  }
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.post("/projects/:pid/brief/rewrite", (req, res, next) => {
+  loadProject(req, true);
+  next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
+});
+
+api.post("/projects/:pid/deliverables", (req, res) => {
+  const p = loadProject(req, true);
+  if ((p.deliverables || []).length >= 100) {
+    throw new Problem("Checklist is full.");
+  }
+  const inp = requireObjectBody(req);
+  const d = {
+    id: "d" + uid(),
+    status: "proposed",
+    description: "",
+    related: "",
+    done: false,
+    title: validateString(inp.title, 180),
+  };
+  if ("description" in inp) d.description = validateString(inp.description, 4000, true);
+  if ("related" in inp) {
+    if (inp.related) findById(p.analysis.requirements, inp.related);
+    d.related = inp.related;
+  }
+  if ("status" in inp) {
+    if (!["confirmed", "proposed", "pending"].includes(inp.status)) {
+      throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+    }
+    d.status = inp.status;
+  }
+  if ("done" in inp) {
+    if (typeof inp.done !== "boolean") {
+      throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+    }
+    d.done = inp.done;
+  }
+  d.manual = true;
+  p.deliverables.push(d);
+  recompute(p);
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.patch("/projects/:pid/deliverables/:did", (req, res) => {
+  const p = loadProject(req, true);
+  const d = findById(p.deliverables, req.params.did);
+  const inp = requireObjectBody(req);
+  if ("title" in inp) d.title = validateString(inp.title, 180);
+  if ("description" in inp) d.description = validateString(inp.description, 4000, true);
+  if ("related" in inp) {
+    if (inp.related) findById(p.analysis.requirements, inp.related);
+    if (inp.related !== d.related) {
+      p.analysis.relationships = (p.analysis.relationships || []).filter(
+        (e) => !(e.target === d.id && e.type === "delivery"),
+      );
+    }
+    d.related = inp.related;
+  }
+  if ("status" in inp) {
+    if (!["confirmed", "proposed", "pending"].includes(inp.status)) {
+      throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+    }
+    d.status = inp.status;
+  }
+  if ("done" in inp) {
+    if (typeof inp.done !== "boolean") {
+      throw new Problem("Invalid request. Check your input.", "BAD_REQUEST", 400);
+    }
+    d.done = inp.done;
+  }
+  if (Object.keys(inp).some((k) => k !== "done")) d.manual = true;
+  recompute(p);
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.delete("/projects/:pid/deliverables/:did", (req, res) => {
+  const p = loadProject(req, true);
+  const d = findById(p.deliverables, req.params.did);
+  p.deliverables = p.deliverables.filter((x) => x.id !== d.id);
+  if (!p.hidden_outputs) p.hidden_outputs = [];
+  p.hidden_outputs.push(d.id);
+  recompute(p);
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.post("/projects/:pid/assistant", (req, res) => {
+  const p = loadProject(req);
+  const inp = requireObjectBody(req);
+  const text = validateString(inp.text, 2000);
+  const answer = helper(p, text);
+  p.assistant.push({ text, answer, at: now() });
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.get("/projects/:pid/export/:fmt", async (req, res, next) => {
+  try {
+    const p = loadProject(req, true);
+    const { fmt } = req.params;
+    if (fmt !== "pdf" && fmt !== "docx") {
+      throw new Problem("We couldn’t find that page or project.", "NOT_FOUND", 404);
+    }
+    const notes = req.query.include_notes === "1";
+    const buffer = fmt === "pdf" ? await exportPdf(p, notes) : await exportDocx(p, notes);
+    const mime =
+      fmt === "pdf"
+        ? "application/pdf"
+        : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    res.setHeader("Content-Type", mime);
+    res.setHeader("Content-Disposition", `attachment; filename="BriefReady-${p.id.slice(0, 6)}.${fmt}"`);
+    res.send(buffer);
+  } catch (err) {
+    next(err);
+  }
+});
+
+api.get("/projects/:pid/:part", (req, res) => {
+  const p = loadProject(req, true);
+  const { part } = req.params;
+  if (part === "requirements" || part === "relationships") {
+    return res.json({ [part]: p.analysis[part] });
+  }
+  if (["questions", "history", "deliverables", "brief"].includes(part)) {
+    return res.json({ [part]: p[part] });
+  }
+  throw new Problem("We couldn’t find that page or project.", "NOT_FOUND", 404);
+});
+
+app.use("/api", api);
+
+// --- Page Routes ---
+const VALID_TABS = new Set(["request", "review", "relationships", "clarify", "brief"]);
+
+app.get("/", (_req, res) => {
+  res.render("landing");
+});
+
+app.get("/workspace", (_req, res) => {
+  res.render("workspace");
+});
+
+app.get("/workspace/:pid", (req, res, next) => {
+  try {
+    getProject(req.briefSession.guest, req.params.pid);
+    res.render("workspace");
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/workspace/:pid/:tab", (req, res, next) => {
+  if (!VALID_TABS.has(req.params.tab)) {
+    return next(new Problem("We couldn’t find that page or project.", "NOT_FOUND", 404));
+  }
+  try {
+    getProject(req.briefSession.guest, req.params.pid);
+    res.render("workspace");
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 404 handler
+app.use((_req, _res, next) => {
+  next(new Problem("We couldn’t find that page or project.", "NOT_FOUND", 404));
+});
+
+// Error handler
+app.use((err, req, res, _next) => {
+  let status = 500;
+  let code = "SERVER_ERROR";
+  let message = "Something went wrong. Retry in a moment.";
+  if (err instanceof Problem) {
+    status = err.status;
+    code = err.code;
+    message = err.message;
+  } else if (err?.code === "LIMIT_FILE_SIZE" || err?.type === "entity.too.large") {
+    status = 413;
+    code = "PAYLOAD_TOO_LARGE";
+    message = "Request too large. Use a smaller file or shorter message.";
+  } else if (err?.type === "entity.parse.failed") {
+    status = 400;
+    code = "BAD_REQUEST";
+    message = "Invalid request. Check your input.";
+  } else {
+    console.error("[BriefReady]", err?.message || err);
+  }
+  if (req.path.startsWith("/api/")) {
+    return res.status(status).json({ success: false, error: { code, message } });
+  }
+  res.status(status).render("error", { status, message });
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`BriefReady running on http://0.0.0.0:${PORT}`);
+});

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<%- include('partials/head', { title: 'Workspace · BriefReady', csrf }) %>
+<link rel="stylesheet" href="/assets/css/work.css">
+<script defer src="/assets/vendor/lucide.min.js"></script>
+<script defer src="/assets/js/base.js"></script>
+<script defer src="/assets/vendor/cytoscape.min.js"></script>
+<script defer src="/assets/js/views.js"></script>
+<script defer src="/assets/js/work.js"></script>
+</head>
+<body>
+<%
+const steps = [
+  ['request', 'Request', 'message-square-text'],
+  ['review', 'Review', 'list-checks'],
+  ['relationships', 'Relationships', 'workflow'],
+  ['clarify', 'Clarify', 'messages-square'],
+  ['brief', 'Final Brief', 'file-text'],
+];
+%>
+<div id="shell">
+<button id="shade" aria-label="Close sidebar" data-act="sidebar"></button>
+<aside id="rail">
+<div class="bar"><%- include('partials/logo') %><button data-act="sidebar" aria-label="Collapse sidebar" class="tool"><i data-lucide="panel-left-close"></i></button></div>
+<button class="action blue" data-act="new"><i data-lucide="plus"></i>New project</button>
+<div class="eyebrow">Workspace</div>
+<nav id="steps" aria-label="Project steps">
+<% steps.forEach(([id, key, ico]) => { %>
+<button data-act="go" data-id="<%= id %>"><i data-lucide="<%= ico %>"></i><%= key %></button>
+<% }); %>
+</nav>
+<div class="eyebrow">Recent projects</div>
+<label class="search"><i data-lucide="search"></i><input id="search" type="search" placeholder="Search projects" aria-label="Search projects"></label>
+<div id="recents"></div>
+<div class="footnav">
+<button data-act="settings"><i data-lucide="settings-2"></i>Settings</button>
+<button id="provider" data-act="settings"></button></div>
+</aside>
+<div class="stage">
+<header id="workhead" class="bar">
+<button class="tool" data-act="sidebar" aria-label="Open sidebar" id="unfold"><i data-lucide="panel-left"></i></button>
+<button class="proj" data-act="rename" title="Rename project"><i data-lucide="folder-open"></i><strong id="name">Opening workspace…</strong><i data-lucide="pencil"></i></button>
+<button class="tool" aria-label="Delete project" data-act="delete"><i data-lucide="trash-2"></i></button>
+<span id="saved" role="status"></span><div id="progress" role="status" hidden><span class="spinner-border spinner-border-sm"></span> <span id="task"></span></div>
+<button class="action tiny" data-act="history" title="Change history" aria-label="Change history"><i data-lucide="history"></i></button>
+<button class="action tiny ai" data-act="assistant" aria-label="Project Assistant"><i data-lucide="sparkles"></i><span>Project Assistant</span></button>
+</header>
+<div id="mode"></div>
+<div class="workbody"><main id="content" tabindex="-1"><p>Opening project…</p></main><aside id="insights"></aside></div>
+</div></div>
+<input type="file" hidden id="files" multiple>
+<dialog id="dialog"><header class="bar"><h3 id="modal-title"></h3><button class="tool" data-act="close" aria-label="Close"><i data-lucide="x"></i></button></header><div id="modal"></div></dialog>
+<div id="notice" role="status" aria-live="polite"></div>
+<noscript>Enable JavaScript to work on a project.</noscript>
+</body>
+</html>
