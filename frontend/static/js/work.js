@@ -179,9 +179,24 @@ function navigate(next, push = true) {
 }
 async function openProject(id, options = {}, step = "request", push = true) {
   if (recorder) throw Error("Stop recording first.");
-  let next = id
-    ? await api("projects/" + id)
-    : await api("projects", "POST", options);
+  let next;
+  let targetStep = steps.includes(step) ? step : "request";
+  let shouldPush = push;
+  if (id) {
+    try {
+      next = await api("projects/" + id);
+    } catch (err) {
+      if (err?.status !== 404) throw err;
+      const existing = (await api("projects")).projects[0]?.id;
+      next = existing
+        ? await api("projects/" + existing)
+        : await api("projects", "POST", options);
+      targetStep = next.analysis ? targetStep : "request";
+      shouldPush = false;
+    }
+  } else {
+    next = await api("projects", "POST", options);
+  }
   projects = (await api("projects")).projects;
   p = next;
   briefPane = "proposal";
@@ -191,14 +206,14 @@ async function openProject(id, options = {}, step = "request", push = true) {
   filter = "confirmed";
   listMode = false;
   $("#search").value = "";
-  navigate(step, push);
-  if (!push) history.replaceState({}, "", workspacePath());
+  navigate(targetStep, shouldPush);
+  if (!shouldPush) history.replaceState({}, "", workspacePath());
 }
 async function boot() {
   statusInfo = await api("settings/models");
   const qs = new URLSearchParams(location.search),
     [id, part] = workspaceLocation();
-  let choose = id;
+  let choose = id || undefined;
   const demo = qs.has("demo") || (!id && !qs.has("new") && statusInfo.demo);
   if (!choose && !demo && !qs.has("new"))
     choose = (await api("projects")).projects[0]?.id;
@@ -231,19 +246,35 @@ async function flush() {
   if (Object.keys(edits).length) await flush();
 }
 async function mutate(path, body = {}, method = "POST", redraw = true) {
-  const result = await api(projectPath() + path, method, body, p.rev);
+  let result;
+  try {
+    result = await api(projectPath() + path, method, body, p.rev);
+  } catch (err) {
+    if (err?.status === 404 && (path === "" || path === "/messages" || path === "/analyse" || path === "/assistant")) {
+      const savedDraft = drafts.message || "";
+      const savedAssistant = drafts.assistant || "";
+      await openProject(null, {}, "request", false);
+      if (savedDraft) drafts.message = savedDraft;
+      if (savedAssistant) drafts.assistant = savedAssistant;
+      render();
+      notify("Previous session reset — opened a fresh project.");
+      return null;
+    }
+    throw err;
+  }
   p = result;
   if (redraw) render();
+  return result;
 }
 async function send() {
   let text = drafts.message;
   if (!text?.trim()) throw Error("Write a message first.");
-  await mutate("/messages", { text }, "POST", false);
-  if (text === drafts.message) drafts.message = "";
+  const res = await mutate("/messages", { text }, "POST", false);
+  if (res && text === drafts.message) drafts.message = "";
   render();
 }
 function openSource(s, e = {}) {
-  let text = e.page ? s.pages[e.page - 1] : s.text;
+  let text = e.page && s.pages?.[e.page - 1] ? s.pages[e.page - 1] : s.text;
   const chars = Array.from(text || "");
   let passage =
     e.start != null
@@ -292,7 +323,7 @@ async function copyText(value) {
   }
 }
 const checklistText = () =>
-  p.deliverables
+  (p.deliverables || [])
     .map(
       (d) =>
         (d.done ? "[x] " : "[ ] ") +
@@ -340,7 +371,7 @@ function settings() {
 function assistant() {
   modal(
     "Project Assistant",
-    `<p>${live() ? "The configured primary or backup provider may receive project context." : "Local guidance based on your review."} This assistant can’t change the project.</p>
+    `<p>${live() ? "Gemini may receive project context while live mode is active." : "Local guidance based on your review."} This assistant can’t change the project.</p>
  <section class="chat">${p.assistant.map((row) => `<b>${esc(row.text)}</b><p class="preserve">${esc(row.answer)}</p>`).join("")}</section>
  <form id="edit-form">${field("text", "Ask about this project", drafts.assistant || "", true, 2000)}<button class="action blue tiny">Ask assistant</button></form>`,
     async (values) => {
@@ -537,9 +568,7 @@ async function action(act, id) {
         "afterbegin",
         statusInfo.mode !== "gemini"
           ? "<b>Local rules mode active.</b>"
-          : statusInfo.backup_verified
-            ? "<b>Primary unavailable. Backup verified.</b>"
-            : '<b class="confirmed">Connection verified</b>',
+          : '<b class="confirmed">Connection verified</b>',
       );
       break;
     case "assistant":
@@ -614,11 +643,12 @@ async function action(act, id) {
       if (drafts.message?.trim()) await send();
       activity("Analysing…");
       const wasLive = live();
-      await mutate("/analyse", {}, "POST", false);
+      const res = await mutate("/analyse", {}, "POST", false);
+      if (!res) break;
       if (wasLive) statusInfo = await api("settings/models");
-      filter = p.analysis.requirements.some((r) => r.status === "confirmed")
+      filter = p.analysis?.requirements?.some((r) => r.status === "confirmed")
         ? "confirmed"
-        : p.analysis.requirements[0]?.status || "confirmed";
+        : p.analysis?.requirements?.[0]?.status || "confirmed";
       navigate("review");
       break;
     }

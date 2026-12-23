@@ -47,7 +47,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const MAX_UPLOAD_MB = Math.min(25, Math.max(1, Number(process.env.MAX_UPLOAD_MB || 15)));
 const DEMO_MODE = process.env.DEMO_MODE === "true";
-const MISSING_PROVIDER_MSG = "The AI provider is not configured. Please configure the server environment.";
 const COOKIE_NAME = "briefready_sid";
 
 const app = express();
@@ -94,8 +93,10 @@ app.use((req, res, next) => {
       sameSite: isHttps ? "none" : "lax",
       secure: isHttps,
       path: "/",
+      maxAge: 30 * 24 * 60 * 60 * 1000,
     });
   }
+  res.setHeader("X-CSRF-Token", session.csrf);
   if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
     const provided = Buffer.from(String(req.get("X-CSRF-Token") || ""));
     const expected = Buffer.from(session.csrf);
@@ -616,29 +617,42 @@ app.get("/workspace", (_req, res) => {
   res.render("workspace");
 });
 
-app.get("/workspace/:pid", (req, res, next) => {
+app.get("/favicon.ico", (_req, res) => {
+  res.redirect(302, "/assets/images/mark.svg");
+});
+
+app.get("/workspace/:pid", (req, res) => {
   try {
     getProject(req.briefSession.guest, req.params.pid);
     res.render("workspace");
-  } catch (err) {
-    next(err);
+  } catch {
+    res.redirect(302, "/workspace");
   }
 });
 
-app.get("/workspace/:pid/:tab", (req, res, next) => {
-  if (!VALID_TABS.has(req.params.tab)) {
-    return next(new Problem("We couldn’t find that page or project.", "NOT_FOUND", 404));
-  }
+app.get("/workspace/:pid/:tab", (req, res) => {
   try {
     getProject(req.briefSession.guest, req.params.pid);
+    if (!VALID_TABS.has(req.params.tab)) {
+      return res.redirect(302, `/workspace/${encodeURIComponent(req.params.pid)}/request`);
+    }
     res.render("workspace");
-  } catch (err) {
-    next(err);
+  } catch {
+    res.redirect(302, "/workspace");
   }
 });
 
-// 404 handler
-app.use((_req, _res, next) => {
+// 404 handler — keep JSON 404 for API/assets, redirect unknown page visits gracefully home
+app.use((req, res, next) => {
+  if (
+    req.method === "GET" &&
+    !req.path.startsWith("/api/") &&
+    !req.path.startsWith("/assets/") &&
+    !req.path.startsWith("/static/") &&
+    req.accepts("html")
+  ) {
+    return res.redirect(302, req.path.startsWith("/workspace") ? "/workspace" : "/");
+  }
   next(new Problem("We couldn’t find that page or project.", "NOT_FOUND", 404));
 });
 

@@ -70,16 +70,16 @@ function renderInsights() {
    )}<p>Clarify open areas to improve completeness. This score doesn’t predict project success.</p>${button("go", "See questions", "messages-square", "clarify")}</details></section>`
     : "";
   let memory = `<details class="panel" open><summary>What you have told us</summary>${
-    Object.entries(p.memory)
+    Object.entries(p.memory || {})
       .map(
         ([key, group]) =>
-          `<div class="memory"><b>${esc(key)}</b>${group.map((v) => (v.evidence ? button("source", v.text, "link-2", allEvidence.push(v.evidence) - 1, "memory-link") : `<span>${esc(v.text)}</span>`)).join("")}</div>`,
+          `<div class="memory"><b>${esc(key)}</b>${(group || []).map((v) => (v.evidence ? button("source", v.text, "link-2", allEvidence.push(v.evidence) - 1, "memory-link") : `<span>${esc(v.text)}</span>`)).join("")}</div>`,
       )
       .join("") ||
     "<p>Your notes and their sources will appear here as you add details.</p>"
   }</details>`;
   let roles = a
-    ? `<section class="panel"><h3>Perspectives</h3>${a.perspectives.map((x) => `<details class="role"><summary>${esc(x.name)}</summary><p>${esc(x.why)}</p>${esc(x.finding)}${x.related.map((id) => button("node", item(a.requirements, id)?.title || id, "link", id, "memory-link")).join("")}</details>`).join("")}</section>`
+    ? `<section class="panel"><h3>Perspectives</h3>${(a.perspectives || []).map((x) => `<details class="role"><summary>${esc(x.name)}</summary><p>${esc(x.why)}</p>${esc(x.finding)}${(x.related || []).map((id) => button("node", item(a.requirements || [], id)?.title || id, "link", id, "memory-link")).join("")}</details>`).join("")}</section>`
     : "";
   let privacy = `<div class="info">${icon("shield-check")}<span>Guest projects belong to this browser session. Export a copy before clearing your cookies.</span></div>`;
   $("#insights").innerHTML =
@@ -118,7 +118,7 @@ function requestView() {
       ? `<section class="thread">${conversation.map((s) => `<article class="message"><div class="bar"><b>${esc(s.kind === "message" ? "You" : s.kind)}${s.hint ? " · " + esc(s.hint) : ""}</b><small>${when(s.at)}</small></div><div class="preserve">${esc(s.text)}</div></article>`).join("")}</section>`
       : `<div class="intro"><div class="spark">${icon("sparkles")}</div><h2>What are you building?</h2><p>Start with a rough idea. You can fill in the gaps later.</p></div>`) +
     composer() +
-    `<div class="analyse-row"><p>${live() ? "Analysis may share this request and its files with the configured primary or backup provider." : ""}</p>${button("analyse", "Analyse Project", "sparkles", "", "action blue")}</div>` +
+    `<div class="analyse-row"><p>${live() ? "Analysis may share this request and its files with Gemini while live mode is active." : ""}</p>${button("analyse", "Analyse Project", "sparkles", "", "action blue")}</div>` +
     '<div id="live-hint" aria-live="polite"></div>' +
     (p.hints?.length
       ? `<section class="panel suggestions"><h3>Details worth adding</h3>${p.hints.map((h) => `<div class="bar"><span>${esc(h.text)}</span>${button("answer", "Answer", "", h.id, "linkish")}${tool("add-hint", "plus", "Add question to conversation", h.id)}${tool("dismiss", "x", "Dismiss suggestion", h.id)}</div>`).join("")}</section>`
@@ -391,9 +391,9 @@ function checklist(preview = false) {
  ${
    ["confirmed", "proposed", "pending"]
      .map((st) => {
-       let rows = p.deliverables.filter((d) => d.status === st);
+       let rows = (p.deliverables || []).filter((d) => d.status === st);
        return rows.length
-         ? `<h3>${st}</h3>${rows.map((d) => `<div class="output"><input type="checkbox" aria-label="Complete ${esc(d.title)}" data-done="${d.id}" ${d.done ? "checked" : ""} ${preview ? "disabled" : ""}><div><b>${esc(d.title)}</b><p>${esc(d.description)}</p><small>${esc(item(p.analysis.requirements, d.related)?.title || "No linked requirement")}</small></div>${preview ? "" : tool("edit-output", "pencil", "Edit deliverable", d.id) + tool("remove-output", "trash-2", "Remove deliverable", d.id)}</div>`).join("")}`
+         ? `<h3>${st}</h3>${rows.map((d) => `<div class="output"><input type="checkbox" aria-label="Complete ${esc(d.title)}" data-done="${d.id}" ${d.done ? "checked" : ""} ${preview ? "disabled" : ""}><div><b>${esc(d.title)}</b><p>${esc(d.description)}</p><small>${esc(item(p.analysis?.requirements || [], d.related)?.title || "No linked requirement")}</small></div>${preview ? "" : tool("edit-output", "pencil", "Edit deliverable", d.id) + tool("remove-output", "trash-2", "Remove deliverable", d.id)}</div>`).join("")}`
          : "";
      })
      .join("") || "<p>No deliverables yet.</p>"

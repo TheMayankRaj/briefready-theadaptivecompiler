@@ -26,25 +26,35 @@ const requestApi = window.briefReadyCloud ||
   ((path, options) => fetch("/api/" + path, options));
 const workspaceHref = window.briefReadyCloud ? "workspace.html" : "/workspace";
 const assetsHref = window.briefReadyCloud ? "assets/" : "/assets/";
-async function api(path, method = "GET", body, rev) {
-  const headers = { "X-CSRF-Token": $("meta[name=csrf-token]").content };
+async function api(path, method = "GET", body, rev, retried = false) {
+  const tokenEl = $("meta[name=csrf-token]");
+  const headers = { "X-CSRF-Token": tokenEl?.content || "" };
   if (rev !== undefined) headers["If-Match"] = String(rev);
-  if (body !== undefined && !(body instanceof FormData)) {
+  let payload = body;
+  if (payload !== undefined && !(payload instanceof FormData)) {
     headers["Content-Type"] = "application/json";
-    body = JSON.stringify(body);
+    payload = JSON.stringify(payload);
   }
   let response;
   try {
-    response = await requestApi(path, { method, headers, body });
+    response = await requestApi(path, { method, headers, body: payload });
   } catch {
     throw Error("Connection interrupted. Your input is still here. Try again.");
   }
+  const freshToken = response.headers?.get?.("X-CSRF-Token");
+  if (freshToken && tokenEl) tokenEl.content = freshToken;
+  if (response.status === 403 && !retried && freshToken && method !== "GET") {
+    return api(path, method, body, rev, true);
+  }
   const value = await response.json().catch(() => null);
-  if (!response.ok || !value)
-    throw Error(
+  if (!response.ok || !value) {
+    const err = Error(
       value?.error?.message ||
         "Unable to complete the request. Refresh and try again.",
     );
+    err.status = response.status;
+    throw err;
+  }
   return value;
 }
 icons();
