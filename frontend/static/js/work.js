@@ -345,7 +345,12 @@ function assistant() {
  <form id="edit-form">${field("text", "Ask about this project", drafts.assistant || "", true, 2000)}<button class="action blue tiny">Ask assistant</button></form>`,
     async (values) => {
       activity("Working…");
+      const wasLive = live();
       await mutate("/assistant", { text: values.text, tab }, "POST", false);
+      if (wasLive) {
+        statusInfo = await api("settings/models");
+        mode();
+      }
       drafts.assistant = "";
       assistant();
       return true;
@@ -443,7 +448,7 @@ async function action(act, id) {
   // Write on the click itself so browsers retain clipboard permission during an autosave.
   if (act === "copy-brief" || act === "copy-section") {
     const key = act === "copy-brief" ? "instruction" : id;
-    await copyText(edits[key] ?? item(p.brief, key).text);
+    await copyText(edits[key] ?? item(p.brief || [], key)?.text ?? "");
     await flush();
     return;
   }
@@ -497,14 +502,17 @@ async function action(act, id) {
           .join("") || "<p>Edits and approved replies will appear here.</p>",
       );
       break;
-    case "restore":
-      await change("/requirements/" + item(p.history, id).requirement, {
+    case "restore": {
+      const h = item(p.history || [], id);
+      if (!h) break;
+      await change("/requirements/" + h.requirement, {
         restore: id,
         reason: "Restored previous version",
       });
       dialog.close();
       notify("Version restored");
       break;
+    }
     case "settings":
       statusInfo = await api("settings/models");
       settings();
@@ -518,16 +526,16 @@ async function action(act, id) {
         {
           provider:
             act === "test"
-              ? $("select[name=provider]").value
+              ? $("select[name=provider]")?.value || statusInfo.provider
               : statusInfo.provider,
-          model: act === "model" ? $("select[name=model]").value : "",
+          model: act === "model" ? $("select[name=model]")?.value || "" : "",
         },
       );
       render();
       settings();
       $("#modal").insertAdjacentHTML(
         "afterbegin",
-        statusInfo.mode === "local_fallback"
+        statusInfo.mode !== "gemini"
           ? "<b>Local rules mode active.</b>"
           : statusInfo.backup_verified
             ? "<b>Primary unavailable. Backup verified.</b>"
@@ -542,8 +550,7 @@ async function action(act, id) {
       break;
     case "upload":
       $("#files").accept =
-        ".txt,.pdf,.docx,.png,.jpg,.jpeg,.webp" +
-        (statusInfo.speech && !p.demo ? ",.wav,.mp3,.m4a" : "");
+        ".txt" + (statusInfo.speech && !p.demo ? ",.wav,.mp3,.m4a" : "");
       $("#files").dataset.target = id;
       $("#files").click();
       break;
@@ -553,12 +560,15 @@ async function action(act, id) {
     case "record":
       await record(id);
       break;
-    case "file":
-      openSource(item(p.sources, id));
+    case "file": {
+      const s = item(p.sources || [], id);
+      if (s) openSource(s);
       break;
+    }
     case "source": {
       const e = allEvidence[id];
-      openSource(item(p.sources, e.source), e);
+      const s = e ? item(p.sources || [], e.source) : null;
+      if (s) openSource(s, e);
       break;
     }
     case "draft-answer":
@@ -575,41 +585,50 @@ async function action(act, id) {
       drafts.hidden = [...(drafts.hidden || []), id];
       showHint();
       break;
-    case "add-hint":
+    case "add-hint": {
+      const h = item(p.hints || [], id);
+      if (!h) break;
       await mutate("/messages", {
-        text: item(p.hints, id).text,
+        text: h.text,
         suggestion: true,
       });
       break;
+    }
     case "dismiss":
       await change("", { dismiss: id });
       break;
-    case "answer":
+    case "answer": {
+      const h = item(p.hints || [], id);
+      if (!h) break;
       form(
         "Answer a suggestion",
-        field("text", esc(item(p.hints, id).text), "", true),
+        field("text", esc(h.text), "", true),
         async (v) => {
           await mutate("/messages", { text: v.text, hint: id });
         },
         "Add answer",
       );
       break;
-    case "analyse":
+    }
+    case "analyse": {
       if (drafts.message?.trim()) await send();
       activity("Analysing…");
+      const wasLive = live();
       await mutate("/analyse", {}, "POST", false);
-      if (live()) statusInfo = await api("settings/models");
+      if (wasLive) statusInfo = await api("settings/models");
       filter = p.analysis.requirements.some((r) => r.status === "confirmed")
         ? "confirmed"
-        : p.analysis.requirements[0].status;
+        : p.analysis.requirements[0]?.status || "confirmed";
       navigate("review");
       break;
+    }
     case "filter":
       filter = id;
       render();
       break;
     case "edit-req": {
       const r = item(req, id);
+      if (!r) break;
       form(
         "Edit requirement",
         field("title", "Title", r.title, false, 180) +
@@ -639,10 +658,11 @@ async function action(act, id) {
       nodeInfo(id);
       break;
     case "fit":
-      cy.fit(undefined, 18);
+      if (cy) cy.fit(undefined, 18);
       break;
     case "zoom-in":
     case "zoom-out":
+      if (!cy) break;
       cy.zoom({
         level: cy.zoom() * (act === "zoom-in" ? 1.25 : 0.8),
         renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 },
@@ -651,10 +671,12 @@ async function action(act, id) {
     case "submit-reply": {
       const text = drafts.reply || "";
       activity("Reviewing reply…");
+      const wasLive = live();
       await mutate("/clarifications", { text }, "POST", false);
+      if (wasLive) statusInfo = await api("settings/models");
       if (drafts.reply === text) drafts.reply = "";
       render();
-      $("#proposals").scrollIntoView({ block: "start" });
+      $("#proposals")?.scrollIntoView({ block: "start" });
       break;
     }
     case "accept":
@@ -664,19 +686,17 @@ async function action(act, id) {
       );
       notify(act === "accept" ? "Project updated" : "Change rejected");
       break;
-    case "edit-change":
+    case "edit-change": {
+      const c = item(p.changes || [], id);
+      if (!c) break;
       form(
         "Edit proposal",
-        field(
-          "description",
-          "Proposed information",
-          item(p.changes, id).description,
-          true,
-        ),
+        field("description", "Proposed information", c.description, true),
         (v) => mutate("/changes/" + id + "/approve", v),
         "Edit and accept",
       );
       break;
+    }
     case "copy-questions":
       await copyText(
         p.questions
@@ -686,9 +706,10 @@ async function action(act, id) {
       );
       break;
     case "copy-q":
-      await copyText(q.text);
+      if (q) await copyText(q.text);
       break;
     case "edit-q":
+      if (!q) break;
       form(
         "Edit question",
         field("text", "Question", q.text, true, 2000),
@@ -697,6 +718,7 @@ async function action(act, id) {
       break;
     case "remove-q":
     case "answered":
+      if (!q) break;
       await change("/questions/" + id, {
         status:
           act === "remove-q"
@@ -707,10 +729,17 @@ async function action(act, id) {
       });
       break;
     case "simplify":
-    case "regenerate":
+    case "regenerate": {
+      if (!q) break;
       activity("Updating question…");
+      const wasLive = live();
       await change("/questions/" + id, { action: act });
+      if (wasLive) {
+        statusInfo = await api("settings/models");
+        mode();
+      }
       break;
+    }
     case "brief-pane":
       briefPane = id;
       render();
@@ -737,7 +766,8 @@ async function action(act, id) {
     case "previous-instruction":
     case "regen-section":
     case "rewrite": {
-      const s = item(p.brief, id);
+      const s = item(p.brief || [], id);
+      if (!s) break;
       const previous = act === "previous-instruction";
       if (act === "rewrite") activity("Rewriting…");
       let value;
@@ -746,6 +776,10 @@ async function action(act, id) {
         if (res.switchedToLocal) {
           statusInfo = await api("settings/models");
           render();
+          break;
+        }
+        if (res.keptOriginal) {
+          notify("Original text kept to preserve project details.");
           break;
         }
         value = res.text;
@@ -768,7 +802,12 @@ async function action(act, id) {
       break;
     case "edit-output":
     case "new-output": {
-      const d = item(p.deliverables, id) || {};
+      const d = item(p.deliverables || [], id) || {
+        title: "",
+        description: "",
+        related: "",
+        status: "proposed",
+      };
       form(
         id ? "Edit deliverable" : "Add deliverable",
         field("title", "Deliverable", d.title, false, 180) +
@@ -811,7 +850,10 @@ async function action(act, id) {
       const href = URL.createObjectURL(await result.blob()),
         link = document.createElement("a");
       link.href = href;
-      link.download = p.title.replace(/[^\p{L}\p{N} -]/gu, "") + "." + act;
+      link.download =
+        (p.title.replace(/[^\p{L}\p{N} -]/gu, "").trim() || "BriefReady") +
+        "." +
+        act;
       link.click();
       setTimeout(() => URL.revokeObjectURL(href), 30000);
       break;

@@ -38,8 +38,6 @@ build/
 .vscode/
 playwright-report/
 test-results/
-.streamlit/secrets.toml
-.streamlit/secrets*.toml
 secrets.toml
 .envrc
 .envrc.*

@@ -170,21 +170,14 @@ api.get("/settings/models", (_req, res) => {
   res.json({ ...status, models: status.configured.length ? [getModel()] : [] });
 });
 
-api.post("/settings/models", (req, res, next) => {
-  const fb = getFallbackStatus();
-  if (!fb.configured) {
-    return next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
-  }
+api.post("/settings/models", (req, res) => {
   const status = statusPayload();
-  res.json({ ...status, models: [getModel()] });
+  res.json({ ...status, models: status.configured.length ? [getModel()] : [] });
 });
 
 api.post("/settings/test-connection", async (_req, res, next) => {
   try {
     const result = await testConnection();
-    if (result.code === "NO_PROVIDER") {
-      return next(new Problem(MISSING_PROVIDER_MSG, "NO_PROVIDER", 503));
-    }
     const status = statusPayload();
     res.json({ ...status, models: result.models || [] });
   } catch (err) {
@@ -365,7 +358,11 @@ const handleQuestion = async (req, res, next) => {
     const q = findById(p.questions, req.params.qid);
     const op = inp.action;
     if (op === "simplify" || op === "regenerate") {
-      const r = findById(p.analysis.requirements, q.related);
+      const r = (p.analysis.requirements || []).find((item) => item.id === q.related) || {
+        title: "this requirement",
+        area: "scope",
+        description: q.reason || q.text,
+      };
       let updatedText = "";
       if (canTryGemini(p)) {
         const aiResult = await rewriteQuestionWithGemini(q.text, r, op);
@@ -455,7 +452,7 @@ api.post("/projects/:pid/brief/rewrite", async (req, res, next) => {
       return res.json({ text: section.text, switchedToLocal: true });
     }
     if (section.id === "request" || section.id === "references") {
-      throw new Problem("Original quotations cannot be rewritten with AI.");
+      return res.json({ text: section.text, keptOriginal: true });
     }
     const approved = (p.analysis.requirements || []).filter((r) =>
       r.status === "confirmed" || r.status === "excluded",
@@ -466,13 +463,13 @@ api.post("/projects/:pid/brief/rewrite", async (req, res, next) => {
     }
     const figures = (txt) => (String(txt || "").match(/[₹€£$]?\d+(?:[.,]\d+)*%?/g) || []).sort();
     if (JSON.stringify(figures(aiResult.text)) !== JSON.stringify(figures(section.text))) {
-      throw new Problem("The rewrite changed a numeric detail. Original text kept. Please retry.");
+      return res.json({ text: section.text, keptOriginal: true });
     }
     if (
       !supported(aiResult.text, section.text) ||
       ((section.id === "budget" || section.id === "timeline") && !preservesTerms(aiResult.text, section.text))
     ) {
-      throw new Problem("The rewrite changed a project detail. Original text kept.");
+      return res.json({ text: section.text, keptOriginal: true });
     }
     res.json({ text: aiResult.text });
   } catch (err) {

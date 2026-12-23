@@ -41,8 +41,9 @@ const item = (list, id) => list.find((v) => v.id === id);
 const sourceName = (s) =>
   s.original_name || s.filename || s.kind + " " + (p.sources.indexOf(s) + 1);
 const sourceButtons = (refs) =>
-  refs
+  (refs || [])
     .map((e) => {
+      if (!e) return "";
       const s = item(p.sources, e.source);
       if (!s) return "";
       const index = allEvidence.push(e) - 1;
@@ -102,7 +103,7 @@ function composer(reply = false) {
  ${attachments(reply)}
  <div class="bar"><div class="actions">${button("upload", "Attach", "paperclip", field, "minor")}${statusInfo.speech && !p.demo ? tool("record", recorder ? "square" : "mic", "Record or stop voice note", field) : ""}</div>
  ${reply ? button("submit-reply", "Review reply", "arrow-right", "", "action tiny blue") : button("send", "Add message", "arrow-up", "", "action tiny")}</div>
- </div><div class="formats">PDF, DOCX, TXT, PNG, JPG, WEBP${statusInfo.speech && !p.demo ? ", MP3, M4A, WAV" : ""} · ${statusInfo.max_mb} MB per file${statusInfo.speech && !p.demo ? " · Audio is sent for transcription on upload." : ""}</div>`;
+ </div><div class="formats">TXT · ${statusInfo.max_mb} MB per file (paste PDF or DOCX text directly)${statusInfo.speech && !p.demo ? " · Audio is sent for transcription on upload." : ""}</div>`;
 }
 function requestView() {
   let conversation = p.sources.filter(
@@ -212,7 +213,9 @@ function graph() {
   $("#map-detail").textContent = "";
   host.className = listMode ? "map-list" : "";
   const edgeTitle = (e) =>
-    item(nodes(), e.source).title + " → " + item(nodes(), e.target).title;
+    (item(nodes(), e.source)?.title || e.source) +
+    " → " +
+    (item(nodes(), e.target)?.title || e.target);
   if (!visible.length) {
     host.textContent = "No matching relationships. Try another filter.";
     return;
@@ -320,7 +323,7 @@ function graph() {
     let edge = evt.target.data();
     modal(
       edgeTitle(edge),
-      `<p>${edge.status} · ${edge.type}</p><p>${esc(edge.reason)}</p>${sourceButtons(edge.evidence)}`,
+      `<p>${edge.status} · ${edge.type}</p><p>${esc(edge.reason)}</p>${sourceButtons(edge.evidence || [])}`,
     );
   });
   $("#map-detail").textContent = edges.length
@@ -329,6 +332,7 @@ function graph() {
 }
 function nodeInfo(id) {
   const n = item(nodes(), id) || item(p.analysis.requirements, id);
+  if (!n) return;
   const related = p.analysis.relationships.filter((e) =>
     [e.source, e.target].includes(id),
   );
@@ -339,7 +343,7 @@ function nodeInfo(id) {
       (related
         .map(
           (e) =>
-            `<p><b>${esc(item(nodes(), e.source).title)} → ${esc(item(nodes(), e.target).title)}</b><br>${e.type} · ${e.status}<br>${esc(e.reason)}</p>`,
+            `<p><b>${esc(item(nodes(), e.source)?.title || e.source)} → ${esc(item(nodes(), e.target)?.title || e.target)}</b><br>${e.type} · ${e.status}<br>${esc(e.reason)}</p>`,
         )
         .join("") || "No linked items."),
   );
@@ -358,7 +362,7 @@ function clarifyView() {
    .map(
      (
        c,
-     ) => `<article class="panel req"><small>${esc(c.decision)} · ${esc(c.area)}</small><h3>${esc(c.title)}</h3><p><b>Previous</b> · ${esc(c.before?.description || "Not specified")}</p><p><b>Proposed</b> · ${esc(c.description)} (${c.status})</p><p>${esc(c.reason)}</p><p><b>Potential impact</b> · ${esc(c.impact)}</p><p><b>Affected</b> · ${esc([c.before?.title || c.title, ...p.analysis.relationships.filter((e) => [e.source, e.target].includes(c.related)).map((e) => item(nodes(), e.source === c.related ? e.target : e.source)?.title)].join(", "))}</p>${sourceButtons([c.evidence])}
+     ) => `<article class="panel req"><small>${esc(c.decision)} · ${esc(c.area)}</small><h3>${esc(c.title)}</h3><p><b>Previous</b> · ${esc(c.before?.description || "Not specified")}</p><p><b>Proposed</b> · ${esc(c.description)} (${c.status})</p><p>${esc(c.reason)}</p><p><b>Potential impact</b> · ${esc(c.impact)}</p><p><b>Affected</b> · ${esc([c.before?.title || c.title, ...p.analysis.relationships.filter((e) => [e.source, e.target].includes(c.related)).map((e) => item(nodes(), e.source === c.related ? e.target : e.source)?.title)].filter(Boolean).join(", "))}</p>${sourceButtons(c.evidence ? [c.evidence] : [])}
  ${c.decision === "pending" ? '<div class="actions mt-3">' + button("accept", "Accept", "check", c.id, "action tiny blue") + button("edit-change", "Edit and accept", "pencil", c.id) + button("reject", "Reject", "x", c.id) + "</div>" : ""}</article>`,
    )
    .join("")}</div>
@@ -375,7 +379,7 @@ function clarifyView() {
      .map(
        (
          q,
-       ) => `<article class="panel req"><small>${esc(q.priority)} priority · ${esc(q.status)} · ${esc(item(p.analysis.requirements, q.related)?.title)}</small><h3>${esc(q.text)}</h3><p>${esc(q.reason)}</p><div class="actions">
+       ) => `<article class="panel req"><small>${esc(q.priority)} priority · ${esc(q.status)} · ${esc(item(p.analysis.requirements, q.related)?.title || "")}</small><h3>${esc(q.text)}</h3><p>${esc(q.reason)}</p><div class="actions">
  ${button("answered", q.status === "open" ? "Mark answered" : "Reopen", "check", q.id)}${tool("edit-q", "pencil", "Edit question", q.id)}${tool("copy-q", "copy", "Copy question", q.id)}${button("simplify", "Simplify", "", q.id, "minor")}${tool("regenerate", "refresh-cw", "Regenerate question", q.id)}${tool("remove-q", "trash-2", "Remove question", q.id)}</div></article>`,
      )
      .join("") || "<p>No questions to resolve.</p>"
