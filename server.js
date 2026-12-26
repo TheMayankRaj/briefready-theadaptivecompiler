@@ -15,7 +15,7 @@ import {
   rewriteSectionWithGemini,
   testConnection,
 } from "./lib/gemini.js";
-import { BRIEF_VERSION, buildBrief, preservesTerms, supported } from "./lib/proposal.js";
+import { BRIEF_VERSION, buildBrief, checkBrief, checkRewriteSafety, preservesTerms, supported } from "./lib/proposal.js";
 import {
   Problem,
   createProject,
@@ -35,12 +35,15 @@ import {
   addMessage,
   decide,
   editRequirement,
+  getAssistantSuggestions,
+  getImpactPreview,
   helperHybrid,
   projectAnalysis,
   projectAnalysisHybrid,
   proposalsHybrid,
   recompute,
   refresh,
+  resolveConflict,
 } from "./lib/workflow.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -199,6 +202,7 @@ api.post("/projects", (req, res) => {
   const title = validateString(inp.title !== undefined ? inp.title : "Untitled project", 100);
   const p = createProject(req.briefSession.guest, false);
   p.title = title;
+  p.user_titled = inp.title !== undefined && title.trim() !== "Untitled project";
   res.status(201).json(saveProject(req.briefSession.guest, p));
 });
 
@@ -211,10 +215,12 @@ api.patch("/projects/:pid", (req, res) => {
   const inp = requireObjectBody(req);
   if ("title" in inp) {
     p.title = validateString(inp.title, 100);
+    p.user_titled = true;
     if (p.analysis) buildBrief(p);
   }
   if ("dismiss" in inp) {
-    p.dismissed.push(validateString(inp.dismiss, 64));
+    const dismissId = validateString(inp.dismiss, 64);
+    if (!p.dismissed.includes(dismissId)) p.dismissed.push(dismissId);
   }
   refresh(p);
   res.json(saveProject(req.briefSession.guest, p));
@@ -235,7 +241,17 @@ api.post("/projects/:pid/messages", (req, res) => {
     const candidate = String(inp.hint).replace(/^gap_/, "");
     key = candidate in GAPS ? candidate : null;
   }
-  addMessage(p, inp.text, inp.suggestion === true ? "suggestion" : "message", key ? { hint: key } : {});
+  const isSuggestion = inp.suggestion === true;
+  if (isSuggestion) {
+    const cleanText = validateString(inp.text, 20000).trim();
+    const exists = (p.sources || []).some(
+      (s) => !s.removed && s.kind === "suggestion" && (s.text || "").trim() === cleanText,
+    );
+    if (exists) {
+      return res.status(200).json(p);
+    }
+  }
+  addMessage(p, inp.text, isSuggestion ? "suggestion" : "message", key ? { hint: key } : {});
   res.status(201).json(saveProject(req.briefSession.guest, p));
 });
 
@@ -272,8 +288,23 @@ api.post("/projects/:pid/attachments", upload.single("file"), (req, res) => {
     );
   }
 
+  if (f.buffer.includes(0)) {
+    throw new Problem("This file appears to be binary or unreadable. Upload a plain UTF-8 .txt file.");
+  }
   let text = f.buffer.toString("utf8");
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  if (!text.trim()) {
+    throw new Problem("This file is empty or contains no readable text.");
+  }
+  if (text.length > 50000) {
+    throw new Problem(
+      "This text file exceeds the 50,000-character extraction limit. Split it into smaller files so nothing is truncated.",
+    );
+  }
+  const replacementCount = (text.match(/\uFFFD/g) || []).length;
+  if (replacementCount > 5 && replacementCount / text.length > 0.02) {
+    throw new Problem("This file could not be read as UTF-8 text. Save it as UTF-8 .txt and try again.");
+  }
   validateString(text, 50000);
 
   const id = uid();
@@ -285,6 +316,10 @@ api.post("/projects/:pid/attachments", upload.single("file"), (req, res) => {
     kind: "document",
     mime: "text/plain; charset=utf-8",
     size: f.buffer.length,
+    lines: text.split(/\r?\n/).length,
+    paragraphs: text.split(/\r?\n[ \t]*\r?\n/).filter((x) => x.trim()).length || 1,
+    rev: 1,
+    versions: [],
     text,
     at: now(),
   };
@@ -349,6 +384,17 @@ api.post("/projects/:pid/analyse", async (req, res, next) => {
 api.patch("/projects/:pid/requirements/:rid", (req, res) => {
   const p = loadProject(req, true);
   editRequirement(p, findById(p.analysis.requirements, req.params.rid), requireObjectBody(req));
+  res.json(saveProject(req.briefSession.guest, p));
+});
+
+api.get("/projects/:pid/requirements/:rid/impact", (req, res) => {
+  const p = loadProject(req, true);
+  res.json(getImpactPreview(p, req.params.rid));
+});
+
+api.post("/projects/:pid/conflicts/:rid/resolve", (req, res) => {
+  const p = loadProject(req, true);
+  resolveConflict(p, findById(p.analysis.requirements, req.params.rid), requireObjectBody(req));
   res.json(saveProject(req.briefSession.guest, p));
 });
 
@@ -445,6 +491,11 @@ api.patch("/projects/:pid/brief", (req, res) => {
   res.json(saveProject(req.briefSession.guest, p));
 });
 
+api.get("/projects/:pid/brief/check", (req, res) => {
+  const p = loadProject(req, true);
+  res.json(checkBrief(p));
+});
+
 api.post("/projects/:pid/brief/rewrite", async (req, res, next) => {
   try {
     const p = loadProject(req, true);
@@ -453,7 +504,7 @@ api.post("/projects/:pid/brief/rewrite", async (req, res, next) => {
       return res.json({ text: section.text, switchedToLocal: true });
     }
     if (section.id === "request" || section.id === "references") {
-      return res.json({ text: section.text, keptOriginal: true });
+      return res.json({ text: section.text, keptOriginal: true, reason: "Original evidence cannot be rewritten." });
     }
     const approved = (p.analysis.requirements || []).filter((r) =>
       r.status === "confirmed" || r.status === "excluded",
@@ -462,15 +513,9 @@ api.post("/projects/:pid/brief/rewrite", async (req, res, next) => {
     if (!aiResult.ok) {
       return res.json({ text: section.text, switchedToLocal: true });
     }
-    const figures = (txt) => (String(txt || "").match(/[₹€£$]?\d+(?:[.,]\d+)*%?/g) || []).sort();
-    if (JSON.stringify(figures(aiResult.text)) !== JSON.stringify(figures(section.text))) {
-      return res.json({ text: section.text, keptOriginal: true });
-    }
-    if (
-      !supported(aiResult.text, section.text) ||
-      ((section.id === "budget" || section.id === "timeline") && !preservesTerms(aiResult.text, section.text))
-    ) {
-      return res.json({ text: section.text, keptOriginal: true });
+    const safety = checkRewriteSafety(section.text, aiResult.text, section.id);
+    if (!safety.ok) {
+      return res.json({ text: section.text, keptOriginal: true, reason: safety.reason });
     }
     res.json({ text: aiResult.text });
   } catch (err) {
@@ -557,14 +602,26 @@ api.delete("/projects/:pid/deliverables/:did", (req, res) => {
   res.json(saveProject(req.briefSession.guest, p));
 });
 
+api.get("/projects/:pid/assistant/suggestions", (req, res) => {
+  const p = loadProject(req);
+  res.json({ prompts: getAssistantSuggestions(p) });
+});
+
 api.post("/projects/:pid/assistant", async (req, res, next) => {
   try {
     const p = loadProject(req);
     const inp = requireObjectBody(req);
     const text = validateString(inp.text, 2000);
     const tab = validateString(inp.tab || "request", 30);
-    const answer = await helperHybrid(p, text, tab);
-    p.assistant.push({ text, answer, at: now() });
+    const result = await helperHybrid(p, text, tab);
+    p.assistant.push({
+      text,
+      answer: result.answer,
+      details: result.details || "",
+      references: result.references || [],
+      proposal_hint: result.proposal_hint || null,
+      at: now(),
+    });
     res.json(saveProject(req.briefSession.guest, p));
   } catch (err) {
     next(err);
@@ -677,7 +734,9 @@ app.use((err, req, res, _next) => {
     console.error("[BriefReady]", err?.message || err);
   }
   if (req.path.startsWith("/api/")) {
-    return res.status(status).json({ success: false, error: { code, message } });
+    const error = { code, message };
+    if (err instanceof Problem && err.details) error.details = err.details;
+    return res.status(status).json({ success: false, error });
   }
   res.status(status).render("error", { status, message });
 });

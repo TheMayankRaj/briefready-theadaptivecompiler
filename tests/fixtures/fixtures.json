@@ -1,0 +1,23 @@
+{
+  "fixture_a": {
+    "id": "fixture_a",
+    "label": "Fixture A — Multilingual travel brief with payment contradiction",
+    "text": "Build a 5-page travel website for Delhi families. Include a WhatsApp enquiry button. Budget ₹25,000. Launch by 15 January 2027. Online payment nahi chahiye. All bookings must be prepaid online at checkout. Design modern rakho. हम फोटो देंगे।"
+  },
+  "fixture_b": {
+    "id": "fixture_b",
+    "label": "Fixture B — Phase-scoped online payments and duplicate phase budgets",
+    "text": "Build a hotel website. Do not include online payments in phase 1. Include online payments in phase 2. Phase 1 budget is ₹25,000. Phase 2 budget is ₹25,000."
+  },
+  "fixture_b2": {
+    "id": "fixture_b2",
+    "label": "Fixture B2 — Role-scoped login compatibility and contact form",
+    "text": "Login is required for admins. No login for visitors. Add a contact form."
+  },
+  "reply_c": {
+    "id": "reply_c",
+    "label": "Reply C — Client reply to Fixture A",
+    "applies_to": "fixture_a",
+    "text": "Our revised budget is ₹35,000 instead of ₹25,000. Launch by 20 January 2027. No online payment or checkout. Only WhatsApp enquiries."
+  }
+}

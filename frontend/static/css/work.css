@@ -1013,3 +1013,24 @@ mark {
     width: 28px;
   }
 }
+@media (max-height: 760px) and (min-width: 901px) {
+  .workbody {
+    padding-top: 22px;
+    padding-bottom: 24px;
+  }
+  .intro {
+    padding: 20px 18px;
+  }
+  .viewhead {
+    margin-bottom: 16px;
+  }
+  .composer textarea {
+    min-height: 86px;
+  }
+  .analyse-row {
+    margin: 14px 0;
+  }
+}
+.stage {
+  overflow-x: clip;
+}

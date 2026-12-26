@@ -13,6 +13,7 @@ let p,
   saving,
   cy,
   listMode = false,
+  focusedNodeId = "",
   recorder,
   busy = false,
   modalSubmit;
@@ -20,7 +21,11 @@ const dialog = $("#dialog"),
   content = $("#content"),
   live = () => statusInfo.configured.length && statusInfo.mode === "gemini" && !p.demo;
 const projectPath = () => "projects/" + p.id;
+let lastFocusedEl = null;
 function modal(title, html, submit, wide = false) {
+  if (!dialog.open && document.activeElement instanceof HTMLElement) {
+    lastFocusedEl = document.activeElement;
+  }
   $("#modal-title").textContent = title;
   $("#modal").innerHTML = html;
   modalSubmit = submit;
@@ -30,6 +35,12 @@ function modal(title, html, submit, wide = false) {
   icons();
   dialog.querySelector("textarea,input:not([type=hidden])")?.focus();
 }
+dialog.addEventListener("close", () => {
+  if (lastFocusedEl && lastFocusedEl.isConnected) {
+    lastFocusedEl.focus();
+  }
+  lastFocusedEl = null;
+});
 function form(title, fields, save, label = "Save changes") {
   modal(
     title,
@@ -205,6 +216,7 @@ async function openProject(id, options = {}, step = "request", push = true) {
   edits = {};
   filter = "confirmed";
   listMode = false;
+  focusedNodeId = "";
   $("#search").value = "";
   navigate(targetStep, shouldPush);
   if (!shouldPush) history.replaceState({}, "", workspacePath());
@@ -273,24 +285,56 @@ async function send() {
   if (res && text === drafts.message) drafts.message = "";
   render();
 }
-function openSource(s, e = {}) {
+function openSource(s, e = {}, candidateIdx = null) {
   let text = e.page && s.pages?.[e.page - 1] ? s.pages[e.page - 1] : s.text;
+  const activeCand =
+    candidateIdx !== null && e.candidates?.[candidateIdx] ? e.candidates[candidateIdx] : null;
+  const startOff = activeCand ? activeCand.start : e.start;
+  const endOff = activeCand ? activeCand.end : e.end;
   const chars = Array.from(text || "");
   let passage =
-    e.start != null
-      ? esc(chars.slice(0, e.start).join("")) +
+    startOff != null && endOff != null
+      ? esc(chars.slice(0, startOff).join("")) +
         "<mark>" +
-        esc(chars.slice(e.start, e.end).join("")) +
+        esc(chars.slice(startOff, endOff).join("")) +
         "</mark>" +
-        esc(chars.slice(e.end).join(""))
+        esc(chars.slice(endOff).join(""))
       : esc(text);
+  const loc = [
+    e.page ? "Page " + e.page : "",
+    (activeCand?.paragraph ?? e.paragraph) ? "Para " + (activeCand?.paragraph ?? e.paragraph) : "",
+    (activeCand?.line ?? e.line) ? "Line " + (activeCand?.line ?? e.line) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const linkedReq = e._reqId ? item(p.analysis?.requirements || [], e._reqId) : null;
+  const verifText = e.ambiguous
+    ? "Ambiguous — multiple occurrences"
+    : e.verification || "";
+  const candButtons =
+    e.ambiguous && e.candidates?.length
+      ? `<div class="panel mb-3"><b>Select matching occurrence</b><p><small>This quote appears ${e.candidates.length} times. Choose the right passage:</small></p><div class="actions">${e.candidates
+          .map(
+            (c, i) =>
+              `<button type="button" class="chip${(candidateIdx ?? 0) === i ? " selected" : ""}" data-cand-src="${esc(allEvidence.indexOf(e))}" data-cand-idx="${i}">Line ${c.line} · Para ${c.paragraph}</button>`,
+          )
+          .join("")}</div></div>`
+      : "";
+  const reqSummary = linkedReq
+    ? `<div class="panel mb-3"><small><b>Requirement</b> · ${esc(linkedReq.title)} (${esc(linkedReq.status)})</small>${linkedReq.reason ? `<p><small>${esc(linkedReq.reason)}</small></p>` : ""}</div>`
+    : "";
   modal(
-    sourceName(s) + (e.page ? " · Page " + e.page : ""),
-    `<p>${when(s.at)} ${s.removed ? " · Archived source" : ""}</p>
+    sourceName(s) + (loc ? " · " + loc : ""),
+    `<p>${when(s.at)}${s.rev ? " · v" + s.rev : ""}${verifText ? " · " + esc(verifText) : ""}${e.index_unit ? " · " + esc(e.index_unit) : ""}${s.removed ? " · Archived source" : ""}</p>
+ ${reqSummary}
+ ${candButtons}
  ${s.kind === "image" ? `<img class="source-img" ${window.briefReadyCloud ? "" : 'src="/api/' + projectPath() + '/attachments/' + s.id + '"'} alt="Uploaded visual source"><p>Image interpretation · OCR may contain errors</p>` : ""}
  ${s.filename ? `<a class="action tiny mb-3" ${window.briefReadyCloud ? "" : 'href="/api/' + projectPath() + '/attachments/' + s.id + '"'} download>Download original</a>` : ""}
  <div class="preserve">${passage}</div>`,
   );
+  for (const btn of $$("[data-cand-idx]", dialog)) {
+    btn.onclick = () => openSource(s, e, Number(btn.dataset.candIdx));
+  }
   if (window.briefReadyCloud && s.filename) {
     const download = $("a[download]", dialog);
     const image = $(".source-img", dialog);
@@ -368,11 +412,45 @@ function settings() {
  ${button("demo", "Open a separate demo", "play")}`,
   );
 }
-function assistant() {
+async function assistant() {
+  let suggestions = [];
+  try {
+    suggestions = (await api(projectPath() + "/assistant/suggestions")).prompts || [];
+  } catch {
+    suggestions = ["Summarize this project", "What information is missing?"];
+  }
+  const historyHtml = (p.assistant || [])
+    .map((row) => {
+      const refsHtml = (row.references || [])
+        .map((ref) => {
+          if (ref.kind === "evidence" && ref.source) {
+            const idx = allEvidence.push({ source: ref.source, quote: ref.quote || "", line: ref.line, paragraph: ref.paragraph, _reqId: ref.req_id || "" }) - 1;
+            return button("source", ref.label || "Evidence", "quote", String(idx), "chip");
+          }
+          if (ref.kind === "requirement" && ref.req_id) {
+            return button("node", ref.label || "Requirement", "link", ref.req_id, "chip");
+          }
+          if (ref.kind === "question") {
+            return button("go", ref.label || "Question", "messages-square", "clarify", "chip");
+          }
+          return "";
+        })
+        .filter(Boolean)
+        .join("");
+      const hintBtn = row.proposal_hint
+        ? `<div class="actions mt-2">${button("propose-from-assistant", row.proposal_hint.label || "Open Client clarification", "arrow-right", row.proposal_hint.suggested_text || "", "action tiny blue")}</div>`
+        : "";
+      return `<article class="panel mb-2"><b>${esc(row.text)}</b><p class="preserve mb-1">${esc(row.answer)}</p>${row.details ? `<details class="mb-1"><summary><small>Show details</small></summary><p class="preserve"><small>${esc(row.details)}</small></p></details>` : ""}${refsHtml ? `<div class="actions mt-1">${refsHtml}</div>` : ""}${hintBtn}</article>`;
+    })
+    .join("");
+  const suggHtml = suggestions.length
+    ? `<div class="actions mb-2">${suggestions.map((s) => button("assistant-suggest", s, "sparkles", s, "chip")).join("")}</div>`
+    : "";
   modal(
-    "Project Assistant",
-    `<p>${live() ? "Gemini may receive project context while live mode is active." : "Local guidance based on your review."} This assistant can’t change the project.</p>
- <section class="chat">${p.assistant.map((row) => `<b>${esc(row.text)}</b><p class="preserve">${esc(row.answer)}</p>`).join("")}</section>
+    "Project Assistant (Read-only)",
+    `<p><small>${live() ? "Gemini may receive active project context while live mode is active." : "Local guidance grounded strictly in this project."} This assistant is read-only and never modifies approved project state.</small></p>
+ ${suggHtml}
+ <section class="chat">${historyHtml || "<p><small>Ask about summaries, confirmed scope with proof, conflicts, dependencies, recent changes, or developer handover.</small></p>"}</section>
  <form id="edit-form">${field("text", "Ask about this project", drafts.assistant || "", true, 2000)}<button class="action blue tiny">Ask assistant</button></form>`,
     async (values) => {
       activity("Working…");
@@ -383,13 +461,15 @@ function assistant() {
         mode();
       }
       drafts.assistant = "";
-      assistant();
+      await assistant();
       return true;
     },
+    true,
   );
-  const chat = $(".chat");
-  chat.scrollTop = chat.scrollHeight;
-  $("textarea", dialog).oninput = (e) => (drafts.assistant = e.target.value);
+  const chat = $(".chat", dialog);
+  if (chat) chat.scrollTop = chat.scrollHeight;
+  const ta = $("textarea", dialog);
+  if (ta) ta.oninput = (e) => (drafts.assistant = e.target.value);
 }
 async function upload(files, reply) {
   for (const file of files) {
@@ -479,7 +559,19 @@ async function action(act, id) {
   // Write on the click itself so browsers retain clipboard permission during an autosave.
   if (act === "copy-brief" || act === "copy-section") {
     const key = act === "copy-brief" ? "instruction" : id;
-    await copyText(edits[key] ?? item(p.brief || [], key)?.text ?? "");
+    const sec = item(p.brief || [], key);
+    if (act === "copy-brief" && sec?.changed) {
+      await flush();
+      modal(
+        "Unresolved discrepancy in Final Project Instruction",
+        `<p>Your manual edit differs from the latest generated instruction. Choose which draft to copy:</p>
+         <div class="panel mb-2"><small><b>Your current edit</b></small><p class="preserve">${esc(edits[key] ?? sec.text)}</p></div>
+         <div class="panel mb-3"><small><b>Updated generated version</b></small><p class="preserve">${esc(sec.generated)}</p></div>
+         <div class="actions">${button("copy-choice-mine", "Keep mine & copy", "copy", key, "action tiny")}${button("copy-choice-updated", "Use updated & copy", "check", key, "action tiny blue")}${button("regen-section", "Merge first", "git-compare", key, "action tiny")}${button("close", "Cancel")}</div>`,
+      );
+      return;
+    }
+    await copyText(edits[key] ?? sec?.text ?? "");
     await flush();
     return;
   }
@@ -522,26 +614,62 @@ async function action(act, id) {
         "Delete project",
       );
       break;
-    case "history":
+    case "history": {
+      const nameOf = (rid) =>
+        item(p.analysis?.requirements || [], rid)?.title ||
+        item(p.deliverables || [], rid)?.title ||
+        rid;
       modal(
         "Requirement history",
         p.history
-          .map(
-            (h) =>
-              `<article class="req panel"><small>${when(h.at)} · ${esc(h.type)} · ${esc(h.requirement)}</small><h3>${esc(h.after.title)}</h3><p>${esc(h.reason)}</p><p>Before · ${esc(h.before?.description || "Not specified")} ${esc(h.before?.status)}</p><p>After · ${esc(h.after.description)} · ${esc(h.after.status)}</p>${sourceButtons(h.source)}${h.before && item(req, h.requirement) ? button("restore", "Restore previous version", "history", h.id) : ""}</article>`,
-          )
+          .map((h) => {
+            const affectedNames = (h.affected || []).map(nameOf).filter(Boolean).join(", ");
+            const statusLabel = h.decision_status ? ` · ${h.decision_status}` : "";
+            const restoreLabel =
+              h.type === "conflict_resolution" && h.decision_status === "resolved"
+                ? "Undo & reopen conflict"
+                : "Restore previous version";
+            return `<article class="req panel"><small>${when(h.at)} · ${esc(h.type)}${esc(statusLabel)}</small><h3>${esc(h.requirement_title || h.after?.title || h.requirement)}</h3><p>${esc(h.reason)}</p>${affectedNames ? `<p><small><b>Affected</b> · ${esc(affectedNames)}</small></p>` : ""}<p><b>Before</b> · ${esc(h.before?.description || "Not specified")}${h.before?.status ? " (" + esc(h.before.status) + ")" : ""}</p><p><b>After</b> · ${esc(h.after?.description || "")}${h.after?.status ? " (" + esc(h.after.status) + ")" : ""}</p>${sourceButtons(h.source)}${h.before && item(req, h.requirement) ? button("restore", restoreLabel, "history", h.id) : ""}</article>`;
+          })
           .join("") || "<p>Edits and approved replies will appear here.</p>",
       );
       break;
+    }
     case "restore": {
       const h = item(p.history || [], id);
       if (!h) break;
-      await change("/requirements/" + h.requirement, {
-        restore: id,
-        reason: "Restored previous version",
-      });
-      dialog.close();
-      notify("Version restored");
+      try {
+        await change("/requirements/" + h.requirement, {
+          restore: id,
+          reason: "Restored previous version",
+        });
+        dialog.close();
+        notify("Version restored");
+      } catch (err) {
+        if (err?.code === "DEPENDENTS_CONFLICT" && err?.details?.dependents?.length) {
+          const itemsHtml = err.details.dependents
+            .map(
+              (d) =>
+                `<li><b>${esc(d.title)}</b> · ${esc(d.type)} (${when(d.at)}) — ${esc(d.reason)}</li>`,
+            )
+            .join("");
+          form(
+            "Dependent changes found",
+            `<p>Restoring this earlier version may overwrite or affect later changes:</p><ul>${itemsHtml}</ul><p>A new restore event will be added to history without deleting earlier entries.</p>`,
+            async () => {
+              await change("/requirements/" + h.requirement, {
+                restore: id,
+                reason: "Restored previous version after reviewing dependent changes",
+                confirm_overwrite: true,
+              });
+              notify("Version restored");
+            },
+            "Confirm restore",
+          );
+          break;
+        }
+        throw err;
+      }
       break;
     }
     case "settings":
@@ -572,7 +700,75 @@ async function action(act, id) {
       );
       break;
     case "assistant":
-      assistant();
+      await assistant();
+      break;
+    case "assistant-suggest":
+      drafts.assistant = id;
+      if ($("textarea[name=text]", dialog)) {
+        $("textarea[name=text]", dialog).value = id;
+        $("textarea[name=text]", dialog).focus();
+      }
+      break;
+    case "propose-from-assistant":
+      drafts.reply = id;
+      dialog.close();
+      navigate("clarify");
+      notify("Drafted in Client clarification — review before submitting.");
+      break;
+    case "copy-choice-mine": {
+      const sec = item(p.brief || [], id);
+      if (sec) await copyText(edits[id] ?? sec.text);
+      dialog.close();
+      break;
+    }
+    case "copy-choice-updated": {
+      const sec = item(p.brief || [], id);
+      if (sec) {
+        await copyText(sec.generated);
+        await change("/brief", { sections: { [id]: null } });
+      }
+      dialog.close();
+      break;
+    }
+    case "check-brief": {
+      const report = await api(projectPath() + "/brief/check");
+      const itemsHtml = report.issues.length
+        ? report.issues
+            .map((iss) => {
+              const targetBtn = iss.target_section
+                ? button("regen-section", "Compare section", "git-compare", iss.target_section, "linkish")
+                : iss.target_pane === "checklist"
+                  ? button("brief-pane-close", "Open checklist", "list-checks", "checklist", "linkish")
+                  : iss.target_filter
+                    ? button("review-filter-close", "Review", "arrow-right", iss.target_filter, "linkish")
+                    : iss.target_tab === "clarify"
+                      ? button("go-close", "Open clarification", "messages-square", "clarify", "linkish")
+                      : "";
+              return `<article class="panel req mb-2"><div class="bar"><div>${badge(iss.severity === "high" ? "conflicting" : iss.severity === "medium" ? "unclear" : "inferred", iss.severity)} <small>${esc(iss.kind.replace(/_/g, " "))}</small></div>${targetBtn}</div><h4>${esc(iss.title)}</h4><p>${esc(iss.detail)}</p></article>`;
+            })
+            .join("")
+        : `<p><b>Ready to export.</b> No discrepancies, conflicts, or missing critical details were found.</p>`;
+      modal(
+        report.draft ? "Check brief · Draft issues found" : "Check brief · Ready",
+        `<p>${esc(report.summary)}</p>${itemsHtml}<div class="actions mt-3">${button("close", "Close")}</div>`,
+        null,
+        true,
+      );
+      break;
+    }
+    case "brief-pane-close":
+      dialog.close();
+      briefPane = id;
+      render();
+      break;
+    case "review-filter-close":
+      dialog.close();
+      if (id && labels[id]) filter = id;
+      navigate("review");
+      break;
+    case "go-close":
+      dialog.close();
+      navigate(id);
       break;
     case "send":
       await send();
@@ -640,7 +836,10 @@ async function action(act, id) {
       break;
     }
     case "analyse": {
-      if (drafts.message?.trim()) await send();
+      const draftMsg = drafts.message || "";
+      if (draftMsg.trim()) {
+        await send();
+      }
       activity("Analysing…");
       const wasLive = live();
       const res = await mutate("/analyse", {}, "POST", false);
@@ -656,30 +855,151 @@ async function action(act, id) {
       filter = id;
       render();
       break;
+    case "review-filter":
+      if (id && labels[id]) filter = id;
+      navigate("review");
+      break;
     case "edit-req": {
       const r = item(req, id);
       if (!r) break;
+      const rels = (p.analysis?.relationships || []).filter((e) => e.source === id || e.target === id);
+      const linkedReqs = [
+        ...new Set(rels.flatMap((e) => [e.source, e.target]).filter((x) => x !== id)),
+      ]
+        .map((x) => item(nodes(), x)?.title)
+        .filter(Boolean);
+      const linkedDelivs = (p.deliverables || []).filter((d) => d.related === id).map((d) => d.title);
+      const linkedQs = (p.questions || []).filter((q) => q.status === "open" && q.related === id).length;
+      const impactSummary =
+        linkedReqs.length || linkedDelivs.length || linkedQs
+          ? `<div class="panel mb-3"><small><b>Impact preview</b> · Changes may affect ${linkedReqs.length ? esc(linkedReqs.join(", ")) : "no other requirements"}${linkedDelivs.length ? ` · Deliverables: ${esc(linkedDelivs.join(", "))}` : ""}${linkedQs ? ` · ${linkedQs} open question(s)` : ""}</small></div>`
+          : "";
       form(
         "Edit requirement",
-        field("title", "Title", r.title, false, 180) +
+        impactSummary +
+          field("title", "Title", r.title, false, 180) +
           field("description", "Description", r.description, true) +
           field("reason", "Change reason", "Edited during review", false, 500),
         (v) => change("/requirements/" + id, v),
       );
       break;
     }
+    case "focus-node":
+      focusedNodeId = id;
+      if (dialog.open) dialog.close();
+      navigate("relationships");
+      break;
+    case "focus-clear":
+      focusedNodeId = "";
+      render();
+      break;
+    case "impact": {
+      const info = await api(projectPath() + "/requirements/" + id + "/impact");
+      const reqList = info.affected_requirements
+        .map((x) => `<li><b>${esc(x.title)}</b> (${esc(x.status)} · ${esc(x.area)})</li>`)
+        .join("");
+      const delivList = info.affected_deliverables
+        .map((d) => `<li><b>${esc(d.title)}</b> (${esc(d.status)}${d.done ? " · done" : ""})</li>`)
+        .join("");
+      const qList = info.affected_questions
+        .map((q) => `<li>${esc(q.text)} <small>(${esc(q.status)} · ${esc(q.priority)})</small></li>`)
+        .join("");
+      modal(
+        "Impact · " + info.requirement.title,
+        `<p>${esc(info.summary)}</p>
+ ${info.prerequisites.length ? `<h4>Prerequisites (incoming)</h4><ul>${info.prerequisites.map((e) => `<li><b>${esc(e.title)}</b> · ${esc(e.type)} (${e.edge_status === "confirmed" ? "verified" : "inferred"}) — ${esc(e.reason)}</li>`).join("")}</ul>` : ""}
+ ${info.downstream.length ? `<h4>Downstream impacts (outgoing)</h4><ul>${info.downstream.map((e) => `<li><b>${esc(e.title)}</b> · ${esc(e.type)} (${e.edge_status === "confirmed" ? "verified" : "inferred"}) — ${esc(e.reason)}</li>`).join("")}</ul>` : ""}
+ ${reqList ? `<h4>Affected requirements</h4><ul>${reqList}</ul>` : ""}
+ ${delivList ? `<h4>Affected deliverables</h4><ul>${delivList}</ul>` : ""}
+ ${qList ? `<h4>Linked questions</h4><ul>${qList}</ul>` : ""}
+ <div class="actions mt-3">${button("focus-node", "Focus in graph", "focus", id, "action tiny blue")}${button("close", "Close")}</div>`,
+      );
+      break;
+    }
+    case "resolve-conflict": {
+      const c = item(req, id);
+      if (!c || c.status !== "conflicting") break;
+      const sideA = c.sides?.a;
+      const sideB = c.sides?.b;
+      const kindLabel = conflictKindLabel(c);
+      const sidesHtml = `<div class="panel mb-3"><small><b>${esc(kindLabel)}</b></small>${c.incompatibility ? `<p><small>${esc(c.incompatibility)}</small></p>` : ""}${sideA ? `<p class="mb-1"><b>Statement A:</b> ${esc(sideA.title)} — ${esc(sideA.description)}</p>${sourceButtons(sideA.evidence || [], sideA.id || c.id)}` : ""}${sideB ? `<p class="mb-1 mt-2"><b>Statement B:</b> ${esc(sideB.title)} — ${esc(sideB.description)}</p>${sourceButtons(sideB.evidence || [], sideB.id || c.id)}` : ""}</div>`;
+      const choicesHtml = `<fieldset class="mb-3"><legend>Choose how to resolve</legend>
+ ${sideA ? `<label class="d-block mb-1"><input type="radio" name="action" value="keep_a" checked> Keep A — ${esc(sideA.title)}</label>` : ""}
+ ${sideB ? `<label class="d-block mb-1"><input type="radio" name="action" value="keep_b"${!sideA ? " checked" : ""}> Keep B — ${esc(sideB.title)}</label>` : ""}
+ ${sideA && sideB ? `<label class="d-block mb-1"><input type="radio" name="action" value="split_context"> Apply to different phases or roles</label>` : ""}
+ <label class="d-block mb-1"><input type="radio" name="action" value="custom"${!sideA && !sideB ? " checked" : ""}> Enter custom resolution</label>
+ <label class="d-block mb-1"><input type="radio" name="action" value="ask_client"> Ask client (keep conflict open)</label>
+ </fieldset>
+ <div id="res-split" hidden>
+   <div class="bar"><small><b>Statement A scope</b></small></div>
+   ${field("phase_a", "Phase for A (optional)", "", false, 80, true)}
+   ${field("role_a", "User role for A (optional)", "", false, 80, true)}
+   <div class="bar"><small><b>Statement B scope</b></small></div>
+   ${field("phase_b", "Phase for B (optional)", "", false, 80, true)}
+   ${field("role_b", "User role for B (optional)", "", false, 80, true)}
+ </div>
+ <div id="res-custom" hidden>
+   ${field("resolution_text", "Agreed resolution", "", true, 2000, true)}
+ </div>
+ <div id="res-ask" hidden>
+   ${field("question", "Question for the client", c.question || `How should we resolve: ${c.title}?`, true, 1000, true)}
+ </div>
+ ${field("reason", "Decision reason (optional)", "", false, 500, true)}
+ <div id="res-preview" class="panel mb-3"></div>`;
+      form(
+        "Resolve conflict · " + c.title,
+        sidesHtml + choicesHtml,
+        async (v) => {
+          const res = await mutate("/conflicts/" + id + "/resolve", v, "POST");
+          if (res) {
+            notify(v.action === "ask_client" ? "Question saved; conflict stays open" : "Conflict resolved");
+          }
+        },
+        "Apply decision",
+      );
+      const updatePreview = () => {
+        const chosen = $('input[name="action"]:checked', dialog)?.value || "keep_a";
+        $("#res-split", dialog).hidden = chosen !== "split_context";
+        $("#res-custom", dialog).hidden = chosen !== "custom";
+        $("#res-ask", dialog).hidden = chosen !== "ask_client";
+        const previewMap = {
+          keep_a: `Keeps “${sideA?.title || "A"}” active (${sideA?.status || "confirmed"}), marks “${sideB?.title || "B"}” as excluded, removes this conflict from active counts and graph conflict links, and recomputes readiness and the brief.`,
+          keep_b: `Keeps “${sideB?.title || "B"}” active (${sideB?.status || "confirmed"}), marks “${sideA?.title || "A"}” as excluded, removes this conflict from active counts and graph conflict links, and recomputes readiness and the brief.`,
+          split_context: `Assigns the phases/roles you enter to Statement A and Statement B, replaces the conflict link with a scoped informational link, and recomputes readiness and the brief. Neither statement gets an invented phase or role.`,
+          custom: `Creates one confirmed manual decision with your exact wording, archives Statement A and B as superseded in Rejected, removes this conflict from active counts, and recomputes readiness and the brief.`,
+          ask_client: `Adds or updates a high-priority open question linked to this conflict. The conflict remains OPEN and active readiness stays capped until resolved.`,
+        };
+        $("#res-preview", dialog).innerHTML = `<small><b>Preview of consequences</b> · ${esc(previewMap[chosen] || "")}</small>`;
+      };
+      for (const radio of $$('input[name="action"]', dialog)) {
+        radio.onchange = updatePreview;
+      }
+      updatePreview();
+      break;
+    }
     case "confirm":
     case "keep":
-    case "reject-req":
       await change("/requirements/" + id, {
         status: {
           confirm: "confirmed",
           keep: "inferred",
-          "reject-req": "rejected",
         }[act],
+        reason: act === "confirm" ? "Manually confirmed during review" : "Kept as possibility",
       });
       notify("Review saved");
       break;
+    case "reject-req": {
+      const r = item(req, id);
+      if (!r) break;
+      form(
+        "Reject assumption",
+        `<p>Record why “${esc(r.title)}” is being rejected so the reason stays traceable.</p>` +
+          field("reason", "Reason for rejecting", "Not needed for this project", false, 500),
+        (v) => change("/requirements/" + id, { status: "rejected", reason: v.reason }),
+        "Reject item",
+      );
+      break;
+    }
     case "toggle-list":
       listMode = !listMode;
       render();
@@ -777,7 +1097,16 @@ async function action(act, id) {
     case "preview":
       modal("Document preview", briefView(true), null, true);
       break;
-    case "copy-document":
+    case "copy-document": {
+      const stale = (p.brief || []).filter((s) => s.changed && !s.supporting);
+      if (stale.length && id !== "force") {
+        modal(
+          "Out-of-sync sections before copying",
+          `<p>The following manual edit(s) differ from the latest generated details:</p><ul>${stale.map((s) => `<li><b>${esc(s.title)}</b></li>`).join("")}</ul><div class="actions">${button("copy-document", "Copy current anyway", "copy", "force", "action tiny blue")}${button("regen-section", "Compare " + stale[0].title, "git-compare", stale[0].id, "action tiny")}${button("close", "Cancel")}</div>`,
+        );
+        break;
+      }
+      if (dialog.open && id === "force") dialog.close();
       await copyText(
         p.brief
           .filter((s) => !s.supporting)
@@ -785,6 +1114,7 @@ async function action(act, id) {
           .join("\n\n"),
       );
       break;
+    }
     case "copy-notes":
       await copyText(
         p.brief
@@ -806,25 +1136,60 @@ async function action(act, id) {
         if (res.switchedToLocal) {
           statusInfo = await api("settings/models");
           render();
+          notify("Original text kept; automatic rewrite is unavailable right now.");
           break;
         }
         if (res.keptOriginal) {
-          notify("Original text kept to preserve project details.");
+          notify(res.reason || "Original text kept to preserve project details.");
           break;
         }
         value = res.text;
       } else {
         value = previous ? s.previous : s.generated;
       }
-      form(
-        "Review " + s.title,
-        `<h4>Current text</h4><p class="preserve">${esc(s.text)}</p><h4>${previous ? "Previous draft" : "Suggested text"}</h4><p class="preserve">${esc(value)}</p>`,
-        () =>
-          change("/brief", {
-            sections: { [id]: act === "regen-section" ? null : value },
-          }),
-        previous ? "Restore previous draft" : "Use suggested text",
+      const currentVal = edits[id] ?? s.text;
+      modal(
+        "Compare · " + s.title,
+        `<div class="panel mb-2"><small><b>Keep mine (current)</b></small><p class="preserve">${esc(currentVal)}</p></div>
+         <div class="panel mb-3"><small><b>${previous ? "Previous draft" : act === "rewrite" ? "AI rewrite" : "Updated generated version"}</b></small><p class="preserve">${esc(value)}</p></div>
+         <form id="edit-form">
+           ${field("merged", "Merge (optional — edit freely before applying)", currentVal, true, 40000, true)}
+           <div class="actions justify-content-end mt-2">
+             ${button("keep-mine-section", "Keep mine", "check", id, "action tiny")}
+             ${button("use-updated-section", previous ? "Restore previous" : "Use updated version", "refresh-cw", id, "action tiny blue")}
+             <button class="action tiny">Apply merged text</button>
+           </div>
+         </form>`,
+        async (v) => {
+          const mergedText = String(v.merged || "").trim();
+          if (!mergedText) throw Error("Merged text cannot be empty.");
+          delete edits[id];
+          await change("/brief", { sections: { [id]: mergedText } });
+          notify("Merged text saved");
+        },
+        true,
       );
+      $("#modal [data-act=use-updated-section]")?.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        perform(async () => {
+          delete edits[id];
+          await change("/brief", {
+            sections: { [id]: act === "regen-section" ? null : value },
+          });
+          dialog.close();
+          notify("Section updated");
+        });
+      });
+      break;
+    }
+    case "keep-mine-section": {
+      const s = item(p.brief || [], id);
+      if (s) {
+        await change("/brief", { sections: { [id]: edits[id] ?? s.text } });
+        notify("Kept your edit");
+      }
+      dialog.close();
       break;
     }
     case "copy-check":
@@ -868,6 +1233,15 @@ async function action(act, id) {
       break;
     case "pdf":
     case "docx": {
+      const stale = (p.brief || []).filter((s) => s.changed && (briefPane === "notes" || !s.supporting));
+      if (stale.length && id !== "force") {
+        modal(
+          "Out-of-sync sections before export",
+          `<p>The following manual edit(s) differ from the latest generated details:</p><ul>${stale.map((s) => `<li><b>${esc(s.title)}</b></li>`).join("")}</ul><p>Export your current text as a draft, or compare sections first.</p><div class="actions">${button(act, "Export anyway", "download", "force", "action tiny blue")}${button("regen-section", "Compare " + stale[0].title, "git-compare", stale[0].id, "action tiny")}${button("close", "Cancel")}</div>`,
+        );
+        break;
+      }
+      if (dialog.open && id === "force") dialog.close();
       activity("Preparing download…");
       const result = await requestApi(
         projectPath() +
@@ -961,6 +1335,12 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = true;
   }
 });
+$("#saved").style.cursor = "pointer";
+$("#saved").addEventListener("click", () => {
+  if (Object.keys(edits).length) {
+    perform(() => flush().then(() => notify("Changes saved")));
+  }
+});
 window.onpopstate = () => {
   const [id, part] = workspaceLocation();
   perform(async () => {
@@ -974,15 +1354,20 @@ boot().catch((e) => {
   icons();
 });
 let priorWidth = 0;
+let resizeRaf = 0;
 new ResizeObserver(([entry]) => {
-  const width = entry.contentRect.width;
+  const width = Math.round(entry.contentRect.width);
   if (width === priorWidth) return;
   priorWidth = width;
-  if (tab === "brief") $$("textarea[data-section]").forEach(resize);
-  if (tab === "relationships" && cy) {
-    cy.resize();
-    cy.fit(undefined, 18);
-  }
+  if (resizeRaf) cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    if (tab === "brief") $$("textarea[data-section]").forEach(resize);
+    if (tab === "relationships" && cy) {
+      cy.resize();
+      cy.fit(undefined, 18);
+    }
+  });
 }).observe(content);
 document.fonts.ready.then(() => $$("textarea[data-section]").forEach(resize));
 

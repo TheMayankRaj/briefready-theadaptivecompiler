@@ -53,6 +53,8 @@ async function api(path, method = "GET", body, rev, retried = false) {
         "Unable to complete the request. Refresh and try again.",
     );
     err.status = response.status;
+    err.code = value?.error?.code || "";
+    err.details = value?.error?.details || null;
     throw err;
   }
   return value;
